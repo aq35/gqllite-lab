@@ -519,8 +519,8 @@ type Other { x: Int }
 	o := gqllite.Bind(r, "Item", items)
 	o.Field("id", itemID)
 	o.Field("a", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID), gqllite.When("X", itemID, items, itemID))) // 判別値の重複
-	o.Field("b", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID)))                                             // Union ではない
-	o.Field("c", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID)))                                             // リスト
+	o.Field("b", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID)))                                           // Union ではない
+	o.Field("c", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID)))                                           // リスト
 	r.Query().Field("item", gqllite.Lookup(items, itemID, "id"))
 	_, err = gqllite.New(r, sqlrepo.NewMemory(nil), gqllite.DefaultConfig(), quiet())
 	if err == nil {
