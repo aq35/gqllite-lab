@@ -425,25 +425,40 @@ type Queryer interface {
 	QueryxContext(ctx context.Context, query string, args ...any) (*sqlx.Rows, error)
 }
 
-// Repo は MySQL 8.0 を使う Store。
+// Repo は SQL データベース（MySQL 8.0・PostgreSQL）を使う Store。
 type Repo struct {
 	db        Queryer
 	batchSize int
 	hook      func(Statement)
+	dialect   Dialect
 }
 
-// NewRepo は Repo を作る。batchSize は IN 句 1 回あたりの最大キー数。
+// NewRepo は MySQL 用の Repo を作る。batchSize は IN 句 1 回あたりの最大キー数。
 func NewRepo(db Queryer, batchSize int) *Repo {
+	return NewRepoDialect(db, batchSize, MySQL)
+}
+
+// NewPostgresRepo は PostgreSQL 用の Repo を作る（ドライバは pgx の stdlib など）。
+func NewPostgresRepo(db Queryer, batchSize int) *Repo {
+	return NewRepoDialect(db, batchSize, Postgres)
+}
+
+// NewRepoDialect は方言を指定して Repo を作る。
+func NewRepoDialect(db Queryer, batchSize int, d Dialect) *Repo {
 	if batchSize <= 0 {
 		batchSize = 500
 	}
-	return &Repo{db: db, batchSize: batchSize}
+	return &Repo{db: db, batchSize: batchSize, dialect: d}
 }
+
+// Dialect は SQL の方言を返す。
+func (r *Repo) Dialect() Dialect { return r.dialect }
 
 // OnStatement は SQL を発行するたびに呼ばれるフックを設定する（記録・テスト用）。
 func (r *Repo) OnStatement(fn func(Statement)) { r.hook = fn }
 
 func (r *Repo) query(ctx context.Context, st Statement) (out []map[string]any, err error) {
+	st.SQL = r.dialect.Rewrite(st.SQL)
 	if r.hook != nil {
 		r.hook(st)
 	}
@@ -552,10 +567,7 @@ type ColumnInfo struct {
 // TableColumns は現在のデータベースにあるテーブル table の列を返す（information_schema.COLUMNS を読むだけ。DDL は実行しない）。
 // テーブルが無ければ空のマップを返す。
 func (r *Repo) TableColumns(ctx context.Context, table string) (map[string]ColumnInfo, error) {
-	st := Statement{
-		SQL:  "SELECT COLUMN_NAME AS `name`, IS_NULLABLE AS `nullable` FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
-		Args: []any{table},
-	}
+	st := Statement{SQL: r.dialect.columnsSQL(), Args: []any{table}}
 	rows, err := r.db.QueryxContext(ctx, st.SQL, st.Args...)
 	if err != nil {
 		return nil, err

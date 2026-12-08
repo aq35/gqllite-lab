@@ -4,6 +4,11 @@
 //	mysql -u gqllite -p gqllite < example/carrier/db/seed.sql
 //	GQLLITE_MYSQL_DSN='gqllite:gqllite@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC' go run ./cmd/server
 //
+// PostgreSQL を使うときは schema_postgres.sql と seed.sql を流し、GQLLITE_PG_DSN を設定する:
+//
+//	psql gqllite -f example/carrier/db/schema_postgres.sql -f example/carrier/db/seed.sql
+//	GQLLITE_PG_DSN='postgres://gqllite:gqllite@127.0.0.1:5432/gqllite?sslmode=disable' go run ./cmd/server
+//
 // http://localhost:8080/playground で GraphiQL が開く（GQLLITE_ENV=production では無効）。
 package main
 
@@ -18,6 +23,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
 
 	carrier "github.com/aq35/gqllite-lab/example/carrier"
@@ -76,7 +82,11 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
-	db, err := sqlx.Open("mysql", dsn)
+	driver, dialect := "mysql", sqlrepo.MySQL
+	if pg := os.Getenv("GQLLITE_PG_DSN"); pg != "" {
+		dsn, driver, dialect = pg, "pgx", sqlrepo.Postgres
+	}
+	db, err := sqlx.Open(driver, dsn)
 	if err != nil {
 		return err
 	}
@@ -84,10 +94,10 @@ func run(logger *slog.Logger) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
-		return fmt.Errorf("mysql: %w", err)
+		return fmt.Errorf("%s: %w", dialect, err)
 	}
 
-	repo := sqlrepo.NewRepo(db, 500)
+	repo := sqlrepo.NewRepoDialect(db, 500, dialect)
 	eng, err := newEngine(repo, cfg, logger)
 	if err != nil {
 		return err

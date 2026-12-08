@@ -14,6 +14,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
 
 	carrier "github.com/aq35/gqllite-lab/example/carrier"
@@ -61,36 +62,49 @@ func memoryBackend() backend {
 	}}
 }
 
+// sqlDB は実データベース 1 つ（テストの間に 1 回だけ作って流し込む）。
+type sqlDB struct {
+	name, driver, env, schema string
+	dialect                   sqlrepo.Dialect
+	once                      sync.Once
+	db                        *sqlx.DB
+	err                       error
+}
+
 var (
-	mysqlOnce sync.Once
-	mysqlDB   *sqlx.DB
-	mysqlErr  error
+	mysqlDB = &sqlDB{name: "mysql", driver: "mysql", env: "GQLLITE_TEST_MYSQL_DSN", schema: "../db/schema.sql", dialect: sqlrepo.MySQL}
+	pgDB    = &sqlDB{name: "postgres", driver: "pgx", env: "GQLLITE_TEST_PG_DSN", schema: "../db/schema_postgres.sql", dialect: sqlrepo.Postgres}
 )
 
-func mysqlBackend() (backend, bool) {
-	dsn := os.Getenv("GQLLITE_TEST_MYSQL_DSN")
-	if dsn == "" {
+func (d *sqlDB) open(t *testing.T) *sqlx.DB {
+	d.once.Do(func() { d.db, d.err = openSeeded(d.driver, os.Getenv(d.env), d.schema) })
+	if d.err != nil {
+		t.Fatalf("%s: %v", d.name, d.err)
+	}
+	return d.db
+}
+
+func (d *sqlDB) backend() (backend, bool) {
+	if os.Getenv(d.env) == "" {
 		return backend{}, false
 	}
-	return backend{name: "mysql", store: func(t *testing.T) (sqlrepo.Store, *sqlLog) {
-		mysqlOnce.Do(func() { mysqlDB, mysqlErr = openSeeded(dsn) })
-		if mysqlErr != nil {
-			t.Fatalf("mysql: %v", mysqlErr)
-		}
+	return backend{name: d.name, store: func(t *testing.T) (sqlrepo.Store, *sqlLog) {
 		log := &sqlLog{}
-		repo := sqlrepo.NewRepo(mysqlDB, 500)
+		repo := sqlrepo.NewRepoDialect(d.open(t), 500, d.dialect)
 		repo.OnStatement(log.add)
 		return repo, log
 	}}, true
 }
 
-// openSeeded は example/carrier/db の schema.sql と seed.sql を流し込む。
-func openSeeded(dsn string) (*sqlx.DB, error) {
-	db, err := sqlx.Open("mysql", dsn)
+func mysqlBackend() (backend, bool) { return mysqlDB.backend() }
+
+// openSeeded は example/carrier/db の DDL と seed.sql を流し込む。
+func openSeeded(driver, dsn, schema string) (*sqlx.DB, error) {
+	db, err := sqlx.Open(driver, dsn)
 	if err != nil {
 		return nil, err
 	}
-	for _, file := range []string{"../db/schema.sql", "../db/seed.sql"} {
+	for _, file := range []string{schema, "../db/seed.sql"} {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
@@ -118,8 +132,10 @@ func stripComments(s string) string {
 
 func backends() []backend {
 	out := []backend{memoryBackend()}
-	if b, ok := mysqlBackend(); ok {
-		out = append(out, b)
+	for _, d := range []*sqlDB{mysqlDB, pgDB} {
+		if b, ok := d.backend(); ok {
+			out = append(out, b)
+		}
 	}
 	return out
 }
@@ -150,10 +166,10 @@ func (e *env) checkTenantPredicate(t *testing.T) {
 	e.sql.mu.Lock()
 	defer e.sql.mu.Unlock()
 	for _, st := range e.sql.sts {
-		if strings.Contains(st.SQL, "FROM `models`") {
+		if strings.Contains(st.SQL, "FROM `models`") || strings.Contains(st.SQL, `FROM "models"`) {
 			continue // 共有マスタ（NewUnscopedTable）だけはテナント条件が無い
 		}
-		if !strings.Contains(st.SQL, "`tenant_id` = ?") {
+		if !strings.Contains(st.SQL, "`tenant_id` = ?") && !strings.Contains(st.SQL, `"tenant_id" = $`) {
 			t.Errorf("SQL without tenant predicate: %s", st.SQL)
 		}
 	}
@@ -641,15 +657,19 @@ func TestFragmentsAndDirectives(t *testing.T) {
 	}
 }
 
-func TestVerifyDatabaseMySQL(t *testing.T) {
-	b, ok := mysqlBackend()
-	if !ok {
-		t.Skip("GQLLITE_TEST_MYSQL_DSN is not set")
-	}
-	e := newEnv(t, b)
-	w, err := e.eng.VerifyDatabase(context.Background(), sqlrepo.NewRepo(mysqlDB, 500))
-	if err != nil || len(w) != 0 {
-		t.Errorf("warnings = %v, err = %v", w, err)
+func TestVerifyDatabaseSQL(t *testing.T) {
+	for _, d := range []*sqlDB{mysqlDB, pgDB} {
+		t.Run(d.name, func(t *testing.T) {
+			b, ok := d.backend()
+			if !ok {
+				t.Skip(d.env + " is not set")
+			}
+			e := newEnv(t, b)
+			w, err := e.eng.VerifyDatabase(context.Background(), sqlrepo.NewRepoDialect(d.open(t), 500, d.dialect))
+			if err != nil || len(w) != 0 {
+				t.Errorf("warnings = %v, err = %v", w, err)
+			}
+		})
 	}
 }
 
@@ -792,7 +812,7 @@ func TestDebugExtension(t *testing.T) {
 		if len(d.Levels) != 2 || len(d.Levels[0].Fetches) != 1 || len(d.Levels[0].Batches) != 1 {
 			t.Errorf("levels = %+v", d.Levels)
 		}
-		if len(d.SQL) == 0 || !strings.Contains(d.SQL[0].Text, "FROM `carriers`") {
+		if len(d.SQL) == 0 || !strings.Contains(strings.ReplaceAll(d.SQL[0].Text, `"`, "`"), "FROM `carriers`") {
 			t.Errorf("sql = %+v", d.SQL)
 		}
 		if len(d.Sets) != 3 || d.TimingMs["total"] <= 0 {

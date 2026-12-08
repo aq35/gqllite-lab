@@ -232,3 +232,14 @@ func TestWhereConditions(t *testing.T) {
 		t.Errorf("memory rows = %v", rows)
 	}
 }
+
+func TestPostgresRewrite(t *testing.T) {
+	in := "SELECT `a`, `desc_col` FROM `t` WHERE `tenant_id` = ? AND `name` LIKE ? AND `x` IN (?, ?) ORDER BY `a` DESC, `id` ASC LIMIT ?"
+	want := `SELECT "a", "desc_col" FROM "t" WHERE "tenant_id" = $1 AND "name" ILIKE $2 AND "x" IN ($3, $4) ORDER BY "a" DESC NULLS LAST, "id" ASC NULLS FIRST LIMIT $5`
+	if got := Postgres.Rewrite(in); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if got := MySQL.Rewrite(in); got != in {
+		t.Errorf("mysql must not change: %s", got)
+	}
+}
