@@ -70,6 +70,14 @@ func Register(r *gqllite.Registry, etaClient eta.Client) {
 		func(id int64, lat, lng float64) eta.Query { return eta.Query{CarrierID: id, Lat: lat, Lng: lng} })
 	arrival := gqllite.Batch("eta.EstimateBatch", etaQuery, ETABatch(etaClient), gqllite.Timeout(ETATimeout))
 
+	// 引数付きの計算と Batch：引数の値ごとに計算し、Batch のキーにも引数が入る
+	argLat := gqllite.Arg[domain.Carrier, float64]("lat")
+	argLng := gqllite.Arg[domain.Carrier, float64]("lng")
+	distance := gqllite.Derive4(carrierLat, carrierLng, argLat, argLng, domain.DistanceKm)
+	etaToQuery := gqllite.Derive3(carrierID, argLat, argLng,
+		func(id int64, lat, lng float64) eta.Query { return eta.Query{CarrierID: id, Lat: lat, Lng: lng} })
+	etaTo := gqllite.Batch("eta.EstimateBatch(to)", etaToQuery, ETABatch(etaClient), gqllite.Timeout(ETATimeout))
+
 	c := gqllite.Bind(r, "Carrier", carriers)
 	c.Field("id", carrierID)
 	c.Field("name", carrierName)
@@ -78,6 +86,8 @@ func Register(r *gqllite.Registry, etaClient eta.Client) {
 	c.Field("battery", carrierBattery)
 	c.Field("canDispatch", canDispatch)
 	c.Field("estimatedArrival", arrival)
+	c.Field("distanceKm", distance)
+	c.Field("etaTo", etaTo)
 	c.Field("createdAt", carrierCreatedAt)
 	c.Field("model", gqllite.BelongsTo(carrierModel, models, modelCode))
 	c.Field("mountedDrone", gqllite.BelongsToOpt(carrierMounted, drones, droneID))

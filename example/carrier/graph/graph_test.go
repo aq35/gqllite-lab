@@ -663,3 +663,31 @@ func TestUnscopedMaster(t *testing.T) {
 		}
 	})
 }
+
+func TestArguments(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		r := gqltest.Do(t, e.eng, t1, `query($lat: Float!) {
+			carriers { nodes {
+				here: distanceKm(lat: 35.68, lng: 139.76)
+				osaka: distanceKm(lat: $lat, lng: 135.50)
+				again: distanceKm(lat: 35.68, lng: 139.76)
+				a: etaTo(lat: 1, lng: 2)
+				b: etaTo(lat: 3, lng: 4)
+			} }
+		}`, map[string]any{"lat": 34.69})
+		noErrors(t, r)
+		eq(t, "here", names(r.At("carriers", "nodes"), "here"), []any{3.5, 5.5, 0.0})
+		eq(t, "osaka", names(r.At("carriers", "nodes"), "osaka"), []any{399.3, 397.5, 402.5})
+		eq(t, "again", names(r.At("carriers", "nodes"), "again"), names(r.At("carriers", "nodes"), "here"))
+		eq(t, "a", names(r.At("carriers", "nodes"), "a"), []any{"2026-03-01T09:03:00Z", "2026-03-01T09:02:00Z", "2026-03-01T09:01:00Z"})
+		// 引数の違う 2 つのエイリアスも、1 回の Batch 呼び出し（キーは 3 行 × 2 通り）
+		bs := e.rec.Batches()
+		if len(bs) != 1 || len(bs[0].Keys) != 6 {
+			t.Errorf("batches = %+v", bs)
+		}
+		if n := e.rec.FetchCount("", ""); n != 1 {
+			t.Errorf("fetches = %d", n)
+		}
+	})
+}

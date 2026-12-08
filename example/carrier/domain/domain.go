@@ -1,7 +1,10 @@
 // Package domain はキャリア業務のデータと純粋関数。GraphQL・DB・HTTP を知らない（標準ライブラリだけに依存する）。
 package domain
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // Status はキャリアの稼働状態。
 type Status string
@@ -64,6 +67,15 @@ func DisplayName(name, code string) string { return name + " (" + code + ")" }
 // CanDispatch は出動可能かを判定する。
 func CanDispatch(status Status, battery int) bool {
 	return status == StatusActive && battery >= MinDispatchBattery
+}
+
+// DistanceKm は 2 地点間の大円距離（km）を返す。
+func DistanceKm(lat1, lng1, lat2, lng2 float64) float64 {
+	const r = 6371.0
+	rad := func(d float64) float64 { return d * math.Pi / 180 }
+	dlat, dlng := rad(lat2-lat1), rad(lng2-lng1)
+	a := math.Sin(dlat/2)*math.Sin(dlat/2) + math.Cos(rad(lat1))*math.Cos(rad(lat2))*math.Sin(dlng/2)*math.Sin(dlng/2)
+	return math.Round(2*r*math.Asin(math.Sqrt(a))*10) / 10
 }
 
 // BatteryLevel はバッテリー残量の区分を返す。

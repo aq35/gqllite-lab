@@ -272,3 +272,32 @@ func TestVerifyDatabase(t *testing.T) {
 		t.Errorf("missing table: %v", err)
 	}
 }
+
+func TestArgValidation(t *testing.T) {
+	r, _ := gqllite.NewRegistry(`
+type Query { item(id: ID!): Item }
+type Item { id: ID! a(x: Int!): Int! b(x: Int): Int c(x: Int!, unused: Int): Int d: Int }
+`)
+	items := gqllite.NewTable(r, "items", itemID, itemTenant)
+	o := gqllite.Bind(r, "Item", items)
+	o.Field("id", itemID)
+	o.Field("a", gqllite.Derive1(gqllite.Arg[item, string]("x"), func(s string) int { return len(s) }))
+	o.Field("b", gqllite.Derive1(gqllite.Arg[item, int]("x"), func(n int) *int { return &n }))
+	o.Field("c", gqllite.Derive1(gqllite.Arg[item, int]("x"), func(n int) *int { return &n }))
+	o.Field("d", gqllite.Derive1(gqllite.Arg[item, int]("x"), func(n int) *int { return &n }))
+	r.Query().Field("item", gqllite.Lookup(items, itemID, "id"))
+	_, err := gqllite.New(r, sqlrepo.NewMemory(nil), gqllite.DefaultConfig(), quiet())
+	if err == nil {
+		t.Fatal("expected errors")
+	}
+	for _, want := range []string{
+		"Item.a: argument x: Go type string cannot receive Int",
+		"Item.b: argument x: the argument is nullable, so use a pointer type instead of int",
+		"Item.c: argument unused is not used by the binding",
+		`Item.d: Arg("x") is not an argument of this field`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
+	}
+}

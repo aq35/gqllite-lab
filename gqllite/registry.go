@@ -337,8 +337,12 @@ func (r *Registry) validate() error {
 			errs = append(errs, n.err)
 		}
 		d := 0
+		n.hasArg = n.kind == nArg
 		for _, in := range n.inputs {
 			visit(in, append(path, n.String()))
+			if in.hasArg {
+				n.hasArg = true
+			}
 			if in.owner != n.owner {
 				add("gqllite: %s: input %s belongs to %s, not %s", n, in, in.owner, n.owner)
 			}
@@ -446,9 +450,7 @@ func (r *Registry) validate() error {
 			}
 			if fd.value != nil {
 				visit(fd.value, nil)
-				if len(f.Arguments) > 0 {
-					add("gqllite: %s: arguments on value fields are not supported", where)
-				}
+				r.checkArgs(where, f, fd.value, add)
 				if err := r.compatible(f.Type, fd.value.out); err != nil {
 					add("gqllite: %s: %v", where, err)
 				}
@@ -457,6 +459,9 @@ func (r *Registry) validate() error {
 			rel := fd.rel
 			visit(rel.parentKey, nil)
 			visit(rel.childKey, nil)
+			if rel.parentKey.hasArg {
+				add("gqllite: %s: relation keys cannot depend on arguments", where)
+			}
 			if rel.childKey.owner != rel.child.goType {
 				add("gqllite: %s: key column %s does not belong to table %s", where, rel.childKey, rel.child.name)
 			}
@@ -526,6 +531,78 @@ func (r *Registry) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// checkArgs は値 v が使う引数（Arg）と、フィールド f の引数を照合する。
+func (r *Registry) checkArgs(where string, f *ast.FieldDefinition, v *node, add func(string, ...any)) {
+	used := map[string]bool{}
+	seen := map[*node]bool{}
+	var walk func(n *node)
+	walk = func(n *node) {
+		if seen[n] || !n.hasArg {
+			return
+		}
+		seen[n] = true
+		if n.kind == nArg {
+			used[n.field] = true
+			a := f.Arguments.ForName(n.field)
+			if a == nil {
+				add("gqllite: %s: Arg(%q) is not an argument of this field", where, n.field)
+				return
+			}
+			if err := r.inputCompatible(a.Type, n.out); err != nil {
+				add("gqllite: %s: argument %s: %v", where, n.field, err)
+			}
+		}
+		for _, in := range n.inputs {
+			walk(in)
+		}
+	}
+	walk(v)
+	for _, a := range f.Arguments {
+		if !used[a.Name] {
+			add("gqllite: %s: argument %s is not used by the binding (use gqllite.Arg)", where, a.Name)
+		}
+	}
+}
+
+// inputCompatible は引数の GraphQL の型と、Arg の Go の型 rt の対応を検証する。
+func (r *Registry) inputCompatible(t *ast.Type, rt reflect.Type) error {
+	if t.Elem != nil {
+		return fmt.Errorf("list arguments are not supported")
+	}
+	if !t.NonNull {
+		if rt.Kind() != reflect.Pointer {
+			return fmt.Errorf("the argument is nullable, so use a pointer type instead of %s", rt)
+		}
+		rt = rt.Elem()
+	} else if rt.Kind() == reflect.Pointer {
+		return fmt.Errorf("the argument is non-null; use %s instead of %s", rt.Elem(), rt)
+	}
+	k := rt.Kind()
+	ok := false
+	switch t.Name() {
+	case "Int":
+		ok = k >= reflect.Int && k <= reflect.Int64
+	case "Float":
+		ok = k == reflect.Float32 || k == reflect.Float64
+	case "String":
+		ok = k == reflect.String
+	case "ID":
+		ok = k == reflect.String || (k >= reflect.Int && k <= reflect.Int64)
+	case "Boolean":
+		ok = k == reflect.Bool
+	default:
+		if def := r.schema.Types[t.Name()]; def != nil && def.Kind == ast.Enum {
+			ok = k == reflect.String
+			break
+		}
+		return fmt.Errorf("argument type %s is not supported (Int, Float, String, ID, Boolean, enum)", t.Name())
+	}
+	if !ok {
+		return fmt.Errorf("Go type %s cannot receive %s", rt, t.Name())
+	}
+	return nil
 }
 
 // connection は Connection 型の形を検証する。

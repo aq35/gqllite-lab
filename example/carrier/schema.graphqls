@@ -30,6 +30,10 @@ type Carrier {
   canDispatch: Boolean!
   "到着予定時刻。予測できない場合は null"
   estimatedArrival: DateTime
+  "指定地点までの直線距離（km）"
+  distanceKm(lat: Float!, lng: Float!): Float!
+  "指定地点への到着予定時刻。予測できない場合は null"
+  etaTo(lat: Float!, lng: Float!): DateTime
   createdAt: DateTime!
   "機種（全テナント共通のマスタ）"
   model: Model!

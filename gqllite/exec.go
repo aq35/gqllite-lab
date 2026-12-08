@@ -621,6 +621,8 @@ func (st *execState) evalPure(n *node, r *rowData) (res result) {
 			return result{err: &internalError{code: CodeInternal, err: fmt.Errorf("%s: %w", n, err)}}
 		}
 		return result{v: v}
+	case nConst:
+		return result{v: n.constVal}
 	case nDerive:
 		args := make([]any, len(n.inputs))
 		for i, in := range n.inputs {

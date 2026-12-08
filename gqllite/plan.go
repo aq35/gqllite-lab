@@ -3,6 +3,7 @@ package gqllite
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -167,13 +168,20 @@ type planner struct {
 	depth     int
 	sets      []*objectSet
 	setIndex  map[setKey]*objectSet
+	clones    map[cloneKey]*node
+}
+
+// cloneKey は「引数に依存する値」と「引数の値」の組。同じ組なら（エイリアスが違っても）同じ値を共有する。
+type cloneKey struct {
+	n    *node
+	args string
 }
 
 func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[string]any, principal *Principal) (*queryPlan, *Error) {
 	if op.Operation != ast.Query {
 		return nil, NewError(CodeOperationUnsupported, "only query operations are supported (got %s)", op.Operation)
 	}
-	p := &planner{reg: reg, cfg: cfg, vars: vars, principal: principal, setIndex: map[setKey]*objectSet{}}
+	p := &planner{reg: reg, cfg: cfg, vars: vars, principal: principal, setIndex: map[setKey]*objectSet{}, clones: map[cloneKey]*node{}}
 	root, err := p.query([]ast.SelectionSet{op.SelectionSet})
 	if err != nil {
 		return nil, err
@@ -440,8 +448,17 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 			continue
 		}
 		if fd.value != nil {
-			n.kind, n.value = respValue, fd.value
-			set.require(fd.value)
+			v := fd.value
+			if v.hasArg {
+				args := f0.ArgumentMap(p.vars)
+				key, _ := json.Marshal(args)
+				var err error
+				if v, err = p.instantiate(v, args, string(key)); err != nil {
+					return nil, p.errAt(g, NewError(CodeBadUserInput, "%v", err))
+				}
+			}
+			n.kind, n.value = respValue, v
+			set.require(v)
 			continue
 		}
 		rel := fd.rel
@@ -490,6 +507,42 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		}
 	}
 	return out, nil
+}
+
+// instantiate は引数に依存する値の部分グラフを複製し、Arg を引数の値の定数に置き換える。
+// 引数に依存しない入力（列など）は複製せずに共有するので、取得する列や Batch のまとめ方は変わらない。
+func (p *planner) instantiate(n *node, args map[string]any, key string) (*node, error) {
+	if !n.hasArg {
+		return n, nil
+	}
+	ck := cloneKey{n: n, args: key}
+	if c := p.clones[ck]; c != nil {
+		return c, nil
+	}
+	c := *n
+	c.id = nodeSeq.Add(1)
+	c.hasArg = false
+	if n.kind == nArg {
+		v, err := n.decode(args[n.field])
+		if errors.Is(err, errUnexpectedNull) {
+			return nil, fmt.Errorf("argument %s must not be null", n.field)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("argument %s: %v", n.field, err)
+		}
+		c.kind, c.constVal, c.inputs = nConst, v, nil
+	} else {
+		c.inputs = make([]*node, len(n.inputs))
+		for i, in := range n.inputs {
+			ci, err := p.instantiate(in, args, key)
+			if err != nil {
+				return nil, err
+			}
+			c.inputs[i] = ci
+		}
+	}
+	p.clones[ck] = &c
+	return &c, nil
 }
 
 // connection は Connection / Edge / PageInfo の選択を計画する。depth は Connection を返すフィールドの深さ。

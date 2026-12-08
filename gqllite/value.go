@@ -2,6 +2,7 @@ package gqllite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -47,6 +48,8 @@ const (
 	nColumn nodeKind = iota + 1
 	nDerive
 	nBatch
+	nArg   // フィールドの引数（計画のときに nConst に置き換える）
+	nConst // 引数の値を埋め込んだ定数（計画ごとに作る）
 )
 
 // node は Value の型を消した内部表現。登録後は変更しない。
@@ -67,7 +70,10 @@ type node struct {
 
 	batch *batchDef // nBatch
 
-	depth int // 起動時に計算: 列=0, 計算=入力の最大, Batch=キー+1
+	constVal any // nConst
+
+	depth  int  // 起動時に計算: 列=0, 計算=入力の最大, Batch=キー+1
+	hasArg bool // 起動時に計算: 推移的に nArg に依存するか
 }
 
 var nodeSeq atomic.Int64
@@ -308,6 +314,26 @@ func parseTime(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("cannot parse time %q", s)
 }
 
+// ---- 引数 ----
+
+// Arg はフィールドの引数 name の値。計算や Batch のキーの入力に使える。
+//
+//	distance := gqllite.Derive4(carrierLat, carrierLng,
+//	    gqllite.Arg[domain.Carrier, float64]("lat"), gqllite.Arg[domain.Carrier, float64]("lng"), geo.DistanceKm)
+//	c.Field("distanceKm", distance) // スキーマ: distanceKm(lat: Float!, lng: Float!): Float!
+//
+// 起動時に、結び付けたフィールドにその引数があり、型が合うこと（Nullable の引数はポインタ型）を検証する。
+// 同じフィールドでも引数の値が違えば別の値として計算し、Batch のキーにも引数の値が入る。
+func Arg[T, V any](name string) Value[T, V] {
+	n := newNode[T, V](nArg, "$"+name)
+	n.field = name // 引数名
+	n.decode, n.err = decoderFor(n.out)
+	if n.err != nil {
+		n.err = fmt.Errorf("gqllite: Arg(%q): %w", name, n.err)
+	}
+	return valueImpl[T, V]{n}
+}
+
 // ---- 計算（純粋関数）----
 
 func derive[T, R any](kind string, inputs []*node, fn func([]any) (any, error)) Value[T, R] {
@@ -531,6 +557,8 @@ func toInt64(v any) (int64, error) {
 		return int64(x), nil
 	case uint32:
 		return int64(x), nil
+	case json.Number:
+		return x.Int64()
 	case float64:
 		if x != float64(int64(x)) {
 			return 0, fmt.Errorf("%v is not an integer", x)
@@ -554,6 +582,8 @@ func toFloat(v any) (float64, error) {
 		return float64(x), nil
 	case int:
 		return float64(x), nil
+	case json.Number:
+		return x.Float64()
 	case []byte:
 		return strconv.ParseFloat(string(x), 64)
 	case string:
