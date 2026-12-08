@@ -405,3 +405,99 @@ type PageInfo { hasNextPage: Boolean! endCursor: String }
 		t.Errorf("Contains on a string column must be accepted:\n%s", msg)
 	}
 }
+
+type meta struct {
+	RefID int64
+	Tag   string
+}
+
+func TestSourceObjectToTable(t *testing.T) {
+	sdl := `
+type Query { items(first: Int, after: String): ItemConnection! }
+type Item { id: ID! name: String! meta: Meta! metas: [Meta!]! }
+type Meta { tag: String! ref: Item! }
+type ItemConnection { nodes: [Item!]! pageInfo: PageInfo! }
+type PageInfo { hasNextPage: Boolean! endCursor: String }
+`
+	r, err := gqllite.NewRegistry(sdl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := gqllite.NewTable(r, "items", itemID, itemTenant)
+	calls := 0
+	metaOf := gqllite.Batch("meta", itemID, func(_ context.Context, req gqllite.BatchRequest[int64]) (gqllite.BatchResult[int64, meta], error) {
+		calls++
+		out := map[int64]meta{}
+		for _, k := range req.Keys {
+			out[k] = meta{RefID: 3 - k, Tag: "m" + strings.Repeat("!", int(k))} // 1 → 2, 2 → 1
+		}
+		return gqllite.BatchResult[int64, meta]{Values: out}, nil
+	})
+	o := gqllite.Bind(r, "Item", items)
+	o.Field("id", itemID)
+	o.Field("name", itemName)
+	o.Field("meta", gqllite.Nested(gqllite.Must(metaOf)))
+	o.Field("metas", gqllite.NestedList(gqllite.Derive1(gqllite.Must(metaOf), func(m meta) []meta { return []meta{m, m} })))
+	m := gqllite.BindSource[meta](r, "Meta")
+	m.Field("tag", gqllite.Prop(func(m meta) string { return m.Tag }))
+	// 値の中のキーから、テーブルの行（同じテナント）をたどる
+	m.Field("ref", gqllite.BelongsTo(gqllite.Prop(func(m meta) int64 { return m.RefID }), items, itemID))
+	r.Query().Field("items", gqllite.List(items, gqllite.OrderBy(itemID.Asc())))
+	eng, err := gqllite.New(r, sqlrepo.NewMemory(itemRows()), gqllite.DevelopmentConfig(), quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := gqltest.Record(eng)
+	res := gqltest.Do(t, eng, p1, `{ items { nodes { name meta { tag ref { name } } metas { ref { id } } } } }`, nil)
+	if len(res.Errors) > 0 {
+		t.Fatal(res.Raw)
+	}
+	want := `{"data":{"items":{"nodes":[{"name":"apple","meta":{"tag":"m!","ref":{"name":"pear"}},"metas":[{"ref":{"id":"2"}},{"ref":{"id":"2"}}]},{"name":"pear","meta":{"tag":"m!!","ref":{"name":"apple"}},"metas":[{"ref":{"id":"1"}},{"ref":{"id":"1"}}]}]}}}`
+	if string(res.Raw) != want {
+		t.Errorf("got  %s\nwant %s", res.Raw, want)
+	}
+	// items の取得 2 回（一覧と、値の中のキーでまとめて 1 回）、Batch 1 回
+	if n := rec.FetchCount("fetch", "items"); n != 2 || calls != 1 {
+		t.Errorf("fetches = %d, batch calls = %d", n, calls)
+	}
+}
+
+func TestSourceObjectValidation(t *testing.T) {
+	sdl := `
+type Query { item(id: ID!): Item }
+type Item { id: ID! a: Meta! b: [Meta!]! c: Meta! d: Other }
+type Meta { tag: String! }
+type Other { x: Int }
+`
+	r, err := gqllite.NewRegistry(sdl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := gqllite.NewTable(r, "items", itemID, itemTenant)
+	one := gqllite.Derive1(itemID, func(id int64) meta { return meta{} })
+	opt := gqllite.Derive1(itemID, func(id int64) gqllite.Maybe[meta] { return gqllite.Maybe[meta]{} })
+	o := gqllite.Bind(r, "Item", items)
+	o.Field("id", itemID)
+	o.Field("a", gqllite.NestedList(gqllite.Derive1(one, func(m meta) []meta { return nil }))) // リストではない
+	o.Field("b", gqllite.Nested(one))                                                          // リスト
+	o.Field("c", gqllite.NestedOpt(opt))                                                       // Non-Null
+	o.Field("d", gqllite.Nested(gqllite.Derive1(itemID, func(int64) string { return "" })))    // BindSource が無い型
+	gqllite.BindSource[meta](r, "Meta").Field("tag", gqllite.Prop(func(m meta) string { return m.Tag }))
+	gqllite.BindSource[item](r, "Other") // どこからも使われない
+	r.Query().Field("item", gqllite.Lookup(items, itemID, "id"))
+	_, err = gqllite.New(r, sqlrepo.NewMemory(nil), gqllite.DefaultConfig(), quiet())
+	if err == nil {
+		t.Fatal("expected errors")
+	}
+	for _, want := range []string{
+		"Item.a: NestedList must return a list of Meta",
+		"Item.b: Nested must return Meta (use NestedList for lists)",
+		"Item.c: NestedOpt may have no result",
+		"Item.d: no BindSource for Go type string",
+		`BindSource("Other") is not reached by any Nested field`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%s", want, err)
+		}
+	}
+}

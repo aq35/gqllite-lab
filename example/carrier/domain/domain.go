@@ -94,6 +94,11 @@ func Readiness(canDispatch bool, status Status, battery int, mountedDroneID *int
 }
 
 // BatteryLevel はバッテリー残量の区分を返す。
+// Flyable は天気が飛行に適しているか（嵐でなく、風速 30km/h 未満）。
+func Flyable(condition string, windKph float64) bool {
+	return condition != "STORM" && windKph < 30
+}
+
 func BatteryLevel(pct int) string {
 	switch {
 	case pct >= 70:

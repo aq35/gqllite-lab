@@ -303,6 +303,7 @@ type result struct {
 type rowData struct {
 	raw  map[string]any
 	vals map[*node]result
+	self any  // BindSource のオブジェクトの値
 	dead bool // すべての位置で null になると確定した（子は取得しない）
 }
 
@@ -316,6 +317,7 @@ type setState struct {
 	hasNext  map[string]bool
 	total    map[string]int64
 	totalErr error
+	byRow    map[*rowData][]*rowData // Nested: 親の行 → 子（BindSource の値）
 }
 
 func (s *setState) add(raw map[string]any) *rowData {
@@ -392,7 +394,7 @@ func nullsObject(pos []*respNode, r *rowData) bool {
 		switch n.kind {
 		case respValue:
 			v = n.value
-		case respBelongsTo, respList, respConnection:
+		case respBelongsTo, respList, respConnection, respNested:
 			v = n.rel.parentKey
 		default:
 			continue
@@ -474,6 +476,10 @@ func (st *execState) fetchLevel(level []*objectSet) {
 			state.err = st.scopeErr
 			continue
 		}
+		if s.origin == originNested {
+			st.nested(s, state)
+			continue
+		}
 		var kind fetchKind
 		var col string
 		var order []sqlrepo.Order
@@ -545,6 +551,46 @@ func (st *execState) fetchLevel(level []*objectSet) {
 	}
 	for _, g := range groups {
 		st.distribute(g)
+	}
+}
+
+// nested は親の行の値から、BindSource のオブジェクトの行を作る（SQL は発行しない）。
+// 親の値がエラーの行は子を作らない（組み立てのときに親のフィールドでエラーにする）。
+func (st *execState) nested(s *objectSet, state *setState) {
+	ps := st.states[s.parent]
+	if ps.err != nil {
+		state.err = ps.err
+		return
+	}
+	state.byRow = map[*rowData][]*rowData{}
+	for _, r := range ps.rows {
+		if r.dead {
+			continue
+		}
+		res := r.vals[s.rel.parentKey]
+		if res.err != nil {
+			continue
+		}
+		var vals []any
+		switch s.rel.mode {
+		case nestedOne:
+			vals = []any{res.v}
+		case nestedOpt:
+			rv := reflect.ValueOf(res.v)
+			if rv.FieldByName("OK").Bool() {
+				vals = []any{rv.FieldByName("Val").Interface()}
+			}
+		case nestedList:
+			rv := reflect.ValueOf(res.v)
+			for i := 0; i < rv.Len(); i++ {
+				vals = append(vals, rv.Index(i).Interface())
+			}
+		}
+		for _, v := range vals {
+			c := state.add(nil)
+			c.self = v
+			state.byRow[r] = append(state.byRow[r], c)
+		}
 	}
 }
 
@@ -758,6 +804,11 @@ func (st *execState) evalPure(n *node, r *rowData) (res result) {
 		return result{v: v}
 	case nConst:
 		return result{v: n.constVal}
+	case nSelf:
+		if r.self == nil {
+			return result{err: &internalError{code: CodeInternal, err: fmt.Errorf("%s: not a BindSource object", n)}}
+		}
+		return result{v: r.self}
 	case nDerive:
 		args := make([]any, len(n.inputs))
 		for i, in := range n.inputs {

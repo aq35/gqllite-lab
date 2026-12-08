@@ -7,6 +7,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/eta"
 	"github.com/aq35/gqllite-lab/example/carrier/graph"
 	"github.com/aq35/gqllite-lab/example/carrier/licensing"
+	"github.com/aq35/gqllite-lab/example/carrier/weather"
 )
 
 func ts(s string) time.Time {
@@ -73,7 +74,17 @@ func Licensing() *licensing.Fake {
 
 // Services はサンプルの外部サービス（すべて偽物）を返す。
 func Services() graph.Services {
-	return graph.Services{ETA: ETA(), Licensing: Licensing()}
+	return graph.Services{ETA: ETA(), Licensing: Licensing(), Weather: Weather()}
+}
+
+// Weather は天気サービスの偽物を返す。Alpha は (35.7, 139.8)、Bravo と Charlie は (35.7, 139.7)、t2 の地点の天気は無い。
+func Weather() *weather.Fake {
+	return &weather.Fake{Reports: map[weather.Point]weather.Report{
+		{Lat: 35.7, Lng: 139.8}: {Condition: "CLEAR", WindKph: 12},
+		{Lat: 35.7, Lng: 139.7}: {Condition: "RAIN", WindKph: 35, Alerts: []weather.Alert{
+			{Level: "WARNING", Message: "強風"}, {Level: "ADVISORY", Message: "大雨"},
+		}},
+	}}
 }
 
 // ETA はテナントごとのキャリアを知っている偽の ETA サービスを返す。

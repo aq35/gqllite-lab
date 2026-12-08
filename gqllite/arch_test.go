@@ -14,6 +14,7 @@ func TestArchitectureBoundaries(t *testing.T) {
 		"github.com/aq35/gqllite-lab/example/carrier/domain":    nil,
 		"github.com/aq35/gqllite-lab/example/carrier/eta":       nil,
 		"github.com/aq35/gqllite-lab/example/carrier/licensing": nil,
+		"github.com/aq35/gqllite-lab/example/carrier/weather":   nil,
 		"github.com/aq35/gqllite-lab/gqllite/scope":             nil,
 		"github.com/aq35/gqllite-lab/gqllite/sqlrepo":           {"github.com/aq35/gqllite-lab/gqllite/scope"},
 	}

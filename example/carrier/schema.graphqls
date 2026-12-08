@@ -65,6 +65,22 @@ type Carrier {
   pilots: [Pilot!]!
   "管理者だけが読める内部コード"
   internalSecretCode: String
+  "現在地の天気（天気サービス）。取得できなければ null"
+  weather: Weather
+}
+
+"天気（天気サービスの結果。DB には無い）"
+type Weather {
+  condition: String!
+  windKph: Float!
+  "飛行に適しているか（嵐でなく、風速 30km/h 未満）"
+  flyable: Boolean!
+  alerts: [WeatherAlert!]!
+}
+
+type WeatherAlert {
+  level: String!
+  message: String!
 }
 
 type Drone {

@@ -9,6 +9,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/eta"
 	"github.com/aq35/gqllite-lab/example/carrier/licensing"
 	"github.com/aq35/gqllite-lab/example/carrier/schema"
+	"github.com/aq35/gqllite-lab/example/carrier/weather"
 	"github.com/aq35/gqllite-lab/gqllite"
 )
 
@@ -60,6 +61,15 @@ func ETABatch(c eta.Client) func(context.Context, gqllite.BatchRequest[eta.Query
 type Services struct {
 	ETA       eta.Client
 	Licensing licensing.Client
+	Weather   weather.Client
+}
+
+// WeatherBatch は天気サービスを Batch の形にする。天気はテナントのデータではないので scope は使わない。
+func WeatherBatch(c weather.Client) func(context.Context, gqllite.BatchRequest[weather.Point]) (gqllite.BatchResult[weather.Point, weather.Report], error) {
+	return func(ctx context.Context, req gqllite.BatchRequest[weather.Point]) (gqllite.BatchResult[weather.Point, weather.Report], error) {
+		vals, err := c.Current(ctx, req.Keys)
+		return gqllite.BatchResult[weather.Point, weather.Report]{Values: vals}, err
+	}
 }
 
 // Register は Carrier サンプルの解決方法を登録する。
@@ -117,6 +127,23 @@ func Register(r *gqllite.Registry, svc Services) {
 		gqllite.Filter("minBattery", gqllite.Gte(droneBattery))))
 	c.Field(schema.Carrier.Pilots, gqllite.HasMany(carrierID, pilots, pilotCarrierID, gqllite.OrderBy(pilotID.Asc())))
 	c.Field(schema.Carrier.InternalSecretCode, carrierSecret, gqllite.RequireRole("ADMIN"))
+
+	// 天気：Batch の結果（構造体）を、テーブルの無いオブジェクト型として書く
+	point := gqllite.Derive2(carrierLat, carrierLng, weather.At)
+	report := gqllite.Batch("weather.Current", point, WeatherBatch(svc.Weather), gqllite.Timeout(ETATimeout))
+	c.Field(schema.Carrier.Weather, gqllite.NestedOpt(report))
+
+	w := gqllite.BindSource[weather.Report](r, schema.TypeWeather)
+	condition := gqllite.Prop(func(r weather.Report) string { return r.Condition })
+	wind := gqllite.Prop(func(r weather.Report) float64 { return r.WindKph })
+	w.Field(schema.Weather.Condition, condition)
+	w.Field(schema.Weather.WindKph, wind)
+	w.Field(schema.Weather.Flyable, gqllite.Derive2(condition, wind, domain.Flyable))
+	w.Field(schema.Weather.Alerts, gqllite.NestedList(gqllite.Prop(func(r weather.Report) []weather.Alert { return r.Alerts })))
+
+	wa := gqllite.BindSource[weather.Alert](r, schema.TypeWeatherAlert)
+	wa.Field(schema.WeatherAlert.Level, gqllite.Prop(func(a weather.Alert) string { return a.Level }))
+	wa.Field(schema.WeatherAlert.Message, gqllite.Prop(func(a weather.Alert) string { return a.Message }))
 
 	d := gqllite.Bind(r, schema.TypeDrone, drones)
 	d.Field(schema.Drone.ID, droneID)

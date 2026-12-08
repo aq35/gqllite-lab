@@ -50,6 +50,7 @@ const (
 	nBatch
 	nArg   // フィールドの引数（計画のときに nConst に置き換える）
 	nConst // 引数の値を埋め込んだ定数（計画ごとに作る）
+	nSelf  // 取得元がカスタムのオブジェクト（BindSource）の値そのもの
 )
 
 // node は Value の型を消した内部表現。登録後は変更しない。
@@ -332,6 +333,21 @@ func Arg[T, V any](name string) Value[T, V] {
 		n.err = fmt.Errorf("gqllite: Arg(%q): %w", name, n.err)
 	}
 	return valueImpl[T, V]{n}
+}
+
+// ---- 取得元がカスタムのオブジェクト ----
+
+// Self は BindSource で結び付けたオブジェクトの値そのもの（型 T の Go の値）。Derive の入力に使う。
+func Self[T any]() Value[T, T] {
+	return valueImpl[T, T]{newNode[T, T](nSelf, "self:"+typeOf[T]().String())}
+}
+
+// Prop は BindSource のオブジェクトの値から、フィールドの値を取り出す（Derive1(Self[T](), fn) と同じ）。
+//
+//	w := gqllite.BindSource[weather.Report](r, "Weather")
+//	w.Field("windKph", gqllite.Prop(func(r weather.Report) float64 { return r.WindKph }))
+func Prop[T, V any](fn func(T) V) Value[T, V] {
+	return Derive1(Self[T](), fn)
 }
 
 // ---- 計算（純粋関数）----

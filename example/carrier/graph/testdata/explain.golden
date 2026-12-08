@@ -51,6 +51,9 @@ Carrier.pilots  [hasMany]  -> pilots
     columns  carriers.id
 Carrier.internalSecretCode  [column]  role=ADMIN
     columns  carriers.internal_secret_code
+Carrier.weather  [nested]  -> source:weather.Report
+    columns  carriers.lat, carriers.lng
+    batches  weather.Current
 Drone.id  [column]
     columns  drones.id
 Drone.name  [column]
@@ -78,6 +81,12 @@ Pilot.license  [column]
 Pilot.licenseStatus  [loadEach]
     columns  pilots.license
     loaders  licensing.Status
+Weather.condition  [computed]
+Weather.windKph  [computed]
+Weather.flyable  [computed]
+Weather.alerts  [nested]  -> source:weather.Alert
+WeatherAlert.level  [computed]
+WeatherAlert.message  [computed]
 
 # Column -> public fields
 carriers.battery_pct             Query.carriers (filter), Carrier.battery, Carrier.canDispatch, Carrier.readiness
@@ -85,8 +94,8 @@ carriers.code                    Carrier.displayName
 carriers.created_at              Query.carriers (filter), Carrier.createdAt
 carriers.id                      Carrier.id, Carrier.estimatedArrival, Carrier.etaTo, Carrier.drones, Carrier.pilots
 carriers.internal_secret_code    Carrier.internalSecretCode [ADMIN]
-carriers.lat                     Carrier.estimatedArrival, Carrier.distanceKm
-carriers.lng                     Carrier.estimatedArrival, Carrier.distanceKm
+carriers.lat                     Carrier.estimatedArrival, Carrier.distanceKm, Carrier.weather
+carriers.lng                     Carrier.estimatedArrival, Carrier.distanceKm, Carrier.weather
 carriers.model_code              Carrier.model
 carriers.mounted_drone_id        Carrier.readiness, Carrier.mountedDrone
 carriers.name                    Query.carriers (filter), Carrier.name, Carrier.displayName

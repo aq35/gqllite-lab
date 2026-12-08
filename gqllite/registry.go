@@ -116,10 +116,13 @@ func NewUnscopedTable[T any, K comparable](r *Registry, name string, pk Column[T
 
 type objectDef struct {
 	gqlName string
-	table   *tableDef
+	table   *tableDef    // テーブルの行（Bind）。BindSource なら nil
+	goType  reflect.Type // BindSource の値の型
 	fields  map[string]*fieldDef
 	order   []string
 }
+
+func (o *objectDef) source() bool { return o.table == nil }
 
 type fieldDef struct {
 	name  string
@@ -144,6 +147,30 @@ func Bind[T any](r *Registry, graphqlType string, t *Table[T]) *Object[T] {
 	}
 	d := &objectDef{gqlName: graphqlType, table: t.d, fields: map[string]*fieldDef{}}
 	t.d.object = d
+	r.objects[graphqlType] = d
+	return &Object[T]{r: r, d: d}
+}
+
+// BindSource は GraphQL のオブジェクト型を、テーブルではなく Go の値 T（外部サービスの結果など）に結び付ける。
+// 値は親のフィールドから Nested・NestedOpt・NestedList で渡す。フィールドは Prop・Self を使った計算で結び付ける。
+//
+//	report := gqllite.Batch("weather.Current", point, weatherBatch)            // Value[Carrier, Maybe[weather.Report]]
+//	c.Field("weather", gqllite.NestedOpt(report))                              // weather: Weather
+//	w := gqllite.BindSource[weather.Report](r, "Weather")
+//	w.Field("windKph", gqllite.Prop(func(r weather.Report) float64 { return r.WindKph }))
+//
+// SQL は発行しない。値の中のキーから、さらにテーブル（BelongsTo など）や Batch をたどれる。
+func BindSource[T any](r *Registry, graphqlType string) *Object[T] {
+	if _, dup := r.objects[graphqlType]; dup {
+		r.errorf("gqllite: type %s is bound twice", graphqlType)
+	}
+	rt := typeOf[T]()
+	for _, o := range r.objects {
+		if o.goType == rt {
+			r.errorf("gqllite: Go type %s is bound to both %s and %s (BindSource)", rt, o.gqlName, graphqlType)
+		}
+	}
+	d := &objectDef{gqlName: graphqlType, goType: rt, fields: map[string]*fieldDef{}}
 	r.objects[graphqlType] = d
 	return &Object[T]{r: r, d: d}
 }
@@ -179,6 +206,15 @@ type relKind int
 const (
 	relBelongsTo relKind = iota + 1
 	relHasMany
+	relNested // 親の値（Go の値）を BindSource のオブジェクトとして書く
+)
+
+type nestedMode int
+
+const (
+	nestedOne  nestedMode = iota + 1 // Value[P, T]
+	nestedOpt                        // Value[P, Maybe[T]]
+	nestedList                       // Value[P, []T]
 )
 
 type relation struct {
@@ -188,6 +224,19 @@ type relation struct {
 	child     *tableDef
 	childKey  *node // 子の列（BelongsTo: 参照先のキー / HasMany: 外部キー）
 	list      listOpts
+
+	// relNested
+	mode      nestedMode
+	childType reflect.Type // T
+	obj       *objectDef   // 起動時に childType から決める
+}
+
+// childObject はリレーションの子のオブジェクト型。
+func (rel *relation) childObject() *objectDef {
+	if rel.kind == relNested {
+		return rel.obj
+	}
+	return rel.child.object
 }
 
 type relBinding[T any] struct{ rel *relation }
@@ -208,6 +257,21 @@ func BelongsToOpt[T, C any, K comparable](fk Value[T, *K], child *Table[C], key 
 // 公開フィールドの型がリストならページングなし、Connection 型なら親ごとのページング付きで解決する。
 func HasMany[T, C any, K comparable](parentKey Value[T, K], child *Table[C], fk Column[C, K], opts ...ListOption) Bindable[T] {
 	return relBinding[T]{&relation{kind: relHasMany, parentKey: parentKey.valueNode(), child: child.d, childKey: fk.n, list: newListOpts(opts)}}
+}
+
+// Nested は親の値 v（Go の値 T）を、BindSource で結び付けたオブジェクトとして書く。
+func Nested[P, T any](v Value[P, T]) Bindable[P] {
+	return relBinding[P]{&relation{kind: relNested, mode: nestedOne, parentKey: v.valueNode(), childType: typeOf[T]()}}
+}
+
+// NestedOpt は Nested の結果が無いことがある版（Batch の結果など）。結果が無ければ null（Nullable のフィールド専用）。
+func NestedOpt[P, T any](v Value[P, Maybe[T]]) Bindable[P] {
+	return relBinding[P]{&relation{kind: relNested, mode: nestedOpt, parentKey: v.valueNode(), childType: typeOf[T]()}}
+}
+
+// NestedList は親の値 v（[]T）を、BindSource のオブジェクトのリストとして書く。
+func NestedList[P, T any](v Value[P, []T]) Bindable[P] {
+	return relBinding[P]{&relation{kind: relNested, mode: nestedList, parentKey: v.valueNode(), childType: typeOf[T]()}}
 }
 
 // ListOption は一覧（Connection・リスト）の設定。
@@ -428,6 +492,7 @@ func (r *Registry) validate() error {
 	}
 
 	connTypes := map[string]bool{}
+	usedSource := map[*objectDef]bool{}
 	tableObject := func(t *tableDef) string {
 		if t.object == nil {
 			add("gqllite: table %s is not bound to any GraphQL type (use Bind)", t.name)
@@ -503,6 +568,9 @@ func (r *Registry) validate() error {
 			add("gqllite: Bind(%q): no such object type in the schema", name)
 			continue
 		}
+		if od.source() && !usedSource[od] {
+			usedSource[od] = false
+		}
 		for _, f := range def.Fields {
 			if strings.HasPrefix(f.Name, "__") {
 				continue
@@ -526,6 +594,13 @@ func (r *Registry) validate() error {
 			}
 			rel := fd.rel
 			visit(rel.parentKey, nil)
+			if rel.kind == relNested {
+				r.checkNested(where, f, rel, add)
+				if rel.obj != nil {
+					usedSource[rel.obj] = true
+				}
+				continue
+			}
 			visit(rel.childKey, nil)
 			if rel.parentKey.hasArg {
 				add("gqllite: %s: relation keys cannot depend on arguments", where)
@@ -572,6 +647,12 @@ func (r *Registry) validate() error {
 			if def.Fields.ForName(fname) == nil {
 				add("gqllite: %s.%s is bound but not in the schema", name, fname)
 			}
+		}
+	}
+
+	for od, used := range usedSource {
+		if !used {
+			add("gqllite: BindSource(%q) is not reached by any Nested field", od.gqlName)
 		}
 	}
 
@@ -631,6 +712,42 @@ func (r *Registry) checkArgs(where string, f *ast.FieldDefinition, v *node, add 
 	for _, a := range f.Arguments {
 		if !used[a.Name] {
 			add("gqllite: %s: argument %s is not used by the binding (use gqllite.Arg)", where, a.Name)
+		}
+	}
+}
+
+// checkNested は Nested・NestedOpt・NestedList のフィールドを検証する。
+func (r *Registry) checkNested(where string, f *ast.FieldDefinition, rel *relation, add func(string, ...any)) {
+	for _, o := range r.objects {
+		if o.source() && o.goType == rel.childType {
+			rel.obj = o
+		}
+	}
+	if rel.obj == nil {
+		add("gqllite: %s: no BindSource for Go type %s", where, rel.childType)
+		return
+	}
+	if rel.parentKey.hasArg {
+		add("gqllite: %s: Nested values cannot depend on arguments", where)
+	}
+	if len(f.Arguments) > 0 {
+		add("gqllite: %s: arguments on Nested fields are not supported", where)
+	}
+	if f.Type.Name() != rel.obj.gqlName {
+		add("gqllite: %s: Nested value of %s must return %s", where, rel.childType, rel.obj.gqlName)
+	}
+	switch rel.mode {
+	case nestedList:
+		if f.Type.Elem == nil {
+			add("gqllite: %s: NestedList must return a list of %s", where, rel.obj.gqlName)
+		}
+	case nestedOpt:
+		if f.Type.Elem != nil || f.Type.NonNull {
+			add("gqllite: %s: NestedOpt may have no result; the field must be a nullable %s", where, rel.obj.gqlName)
+		}
+	default:
+		if f.Type.Elem != nil {
+			add("gqllite: %s: Nested must return %s (use NestedList for lists)", where, rel.obj.gqlName)
 		}
 	}
 }

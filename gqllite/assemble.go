@@ -206,6 +206,24 @@ func (a *assembler) field(n *respNode, row *rowData, path []any) (any, bool) {
 			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: non-null field resolved to null", n.parent, n.name)})
 		}
 		return v, true
+	case respNested:
+		state := a.st.states[n.set]
+		if state.err != nil {
+			return a.fail(n, path, state.err)
+		}
+		if res := row.vals[n.rel.parentKey]; res.err != nil {
+			return a.fail(n, path, res.err)
+		}
+		rows := state.byRow[row]
+		if n.rel.mode == nestedList {
+			return a.list(n, n.typ, rows, path, func(r *rowData, p []any) (any, bool) {
+				return a.object(n.children, r, p)
+			})
+		}
+		if len(rows) == 0 {
+			return nil, true // NestedOpt の結果なし（Nullable は起動時に検証済み）
+		}
+		return a.objectOrFail(n, rows[0], path)
 	case respBelongsTo, respList, respConnection:
 		state := a.st.states[n.set]
 		if state.err != nil {

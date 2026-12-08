@@ -15,6 +15,8 @@ const (
 	TypePageInfo          = "PageInfo"
 	TypePilot             = "Pilot"
 	TypeQuery             = "Query"
+	TypeWeather           = "Weather"
+	TypeWeatherAlert      = "WeatherAlert"
 )
 
 // Carrier は Carrier のフィールド名。
@@ -35,6 +37,7 @@ var Carrier = struct {
 	Drones             string
 	Pilots             string
 	InternalSecretCode string
+	Weather            string
 }{
 	ID:                 "id",
 	Name:               "name",
@@ -52,6 +55,7 @@ var Carrier = struct {
 	Drones:             "drones",
 	Pilots:             "pilots",
 	InternalSecretCode: "internalSecretCode",
+	Weather:            "weather",
 }
 
 // CarrierConnection は CarrierConnection のフィールド名。
@@ -157,4 +161,26 @@ var Query = struct {
 	Carrier:  "carrier",
 	Drone:    "drone",
 	Carriers: "carriers",
+}
+
+// Weather は Weather のフィールド名。
+var Weather = struct {
+	Condition string
+	WindKph   string
+	Flyable   string
+	Alerts    string
+}{
+	Condition: "condition",
+	WindKph:   "windKph",
+	Flyable:   "flyable",
+	Alerts:    "alerts",
+}
+
+// WeatherAlert は WeatherAlert のフィールド名。
+var WeatherAlert = struct {
+	Level   string
+	Message string
+}{
+	Level:   "level",
+	Message: "message",
 }

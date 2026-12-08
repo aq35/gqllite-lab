@@ -18,7 +18,7 @@ type Explanation struct {
 // FieldExplain は公開フィールド 1 つ分。
 type FieldExplain struct {
 	Type, Field string
-	Kind        string   // column / computed / batch / loadEach / belongsTo / hasMany / lookup / list
+	Kind        string   // column / computed / batch / loadEach / belongsTo / hasMany / nested / lookup / list
 	Role        string   // RequireRole（無ければ空）
 	Columns     []string // 推移的に入力になる列（"table.column"）
 	Batches     []string // 推移的に使う Batch
@@ -143,10 +143,14 @@ func (e *Engine) Explain() *Explanation {
 				collect(&fe, v)
 			} else {
 				rel := fd.rel
-				fe.Kind, fe.Target = "belongsTo", rel.child.name
-				if rel.kind == relHasMany {
-					fe.Kind = "hasMany"
+				switch rel.kind {
+				case relNested:
+					fe.Kind, fe.Target = "nested", "source:"+rel.childType.String()
+				case relHasMany:
+					fe.Kind, fe.Target = "hasMany", rel.child.name
 					fe.Filters = listFilters(rel.list, rel.child)
+				default:
+					fe.Kind, fe.Target = "belongsTo", rel.child.name
 				}
 				collect(&fe, rel.parentKey)
 			}

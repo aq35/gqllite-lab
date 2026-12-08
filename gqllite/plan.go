@@ -29,6 +29,7 @@ const (
 	originLookup originKind = iota + 1
 	originList
 	originRelation
+	originNested // 親の行の値（Go の値）から作る。SQL は発行しない
 )
 
 type objectSet struct {
@@ -128,6 +129,7 @@ const (
 	respBelongsTo  // オブジェクト 1 件
 	respList       // HasMany（リスト）
 	respConnection // HasMany / List（Connection）
+	respNested     // Nested / NestedOpt / NestedList
 
 	// Connection の内部
 	respEdges
@@ -249,7 +251,9 @@ func (p *planner) getSet(k setKey, obj *objectDef, init func(*objectSet)) *objec
 	}
 	s := &objectSet{id: len(p.sets) + 1, obj: obj, table: obj.table, origin: k.origin, colSeen: map[string]bool{}, needed: map[*node]bool{}}
 	init(s)
-	s.addCol(s.table.pk.column)
+	if s.table != nil {
+		s.addCol(s.table.pk.column)
+	}
 	p.sets = append(p.sets, s)
 	p.setIndex[k] = s
 	return s
@@ -477,8 +481,18 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		rel := fd.rel
 		n.rel = rel
 		set.require(rel.parentKey)
-		childObj := rel.child.object
+		childObj := rel.childObject()
 		switch {
+		case rel.kind == relNested:
+			child := p.getSet(setKey{origin: originNested, src: rel, parent: set.id}, childObj, func(s *objectSet) {
+				s.level, s.parent, s.rel = set.level+1, set, rel
+			})
+			n.kind, n.set = respNested, child
+			children, err := p.object(child, childSets(g), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			n.children = children
 		case rel.kind == relBelongsTo:
 			child := p.getSet(setKey{origin: originRelation, src: rel, parent: set.id}, childObj, func(s *objectSet) {
 				s.level, s.parent, s.rel = set.level+1, set, rel

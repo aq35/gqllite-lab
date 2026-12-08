@@ -21,6 +21,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/fixture"
 	"github.com/aq35/gqllite-lab/example/carrier/graph"
 	"github.com/aq35/gqllite-lab/example/carrier/licensing"
+	"github.com/aq35/gqllite-lab/example/carrier/weather"
 	"github.com/aq35/gqllite-lab/gqllite"
 	"github.com/aq35/gqllite-lab/gqllite/gen"
 	"github.com/aq35/gqllite-lab/gqllite/gqltest"
@@ -32,11 +33,12 @@ import (
 // 同じテストを sqlrepo.Memory と MySQL 8.0（GQLLITE_TEST_MYSQL_DSN があるとき）の両方で実行する。
 
 type env struct {
-	eng *gqllite.Engine
-	rec *gqltest.Recorder
-	eta *eta.Fake
-	lic *licensing.Fake
-	sql *sqlLog // MySQL のときだけ
+	eng     *gqllite.Engine
+	rec     *gqltest.Recorder
+	eta     *eta.Fake
+	lic     *licensing.Fake
+	weather *weather.Fake
+	sql     *sqlLog // MySQL のときだけ
 }
 
 type sqlLog struct {
@@ -129,13 +131,14 @@ func newEnvWith(t *testing.T, b backend, cfg gqllite.Config, fake *eta.Fake) *en
 		t.Fatal(err)
 	}
 	lic := fixture.Licensing()
-	graph.Register(r, graph.Services{ETA: fake, Licensing: lic})
+	wf := fixture.Weather()
+	graph.Register(r, graph.Services{ETA: fake, Licensing: lic, Weather: wf})
 	store, log := b.store(t)
 	eng, err := gqllite.New(r, store, cfg, quietLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{eng: eng, rec: gqltest.Record(eng), eta: fake, lic: lic, sql: log}
+	e := &env{eng: eng, rec: gqltest.Record(eng), eta: fake, lic: lic, weather: wf, sql: log}
 	if log != nil {
 		t.Cleanup(func() { e.checkTenantPredicate(t) })
 	}
@@ -953,4 +956,49 @@ func TestFiltersAndSort(t *testing.T) {
 		r = do(t, e, t2, `{ carriers(nameContains: "a") { nodes { name } } }`)
 		eq(t, "t2", names(r.At("carriers", "nodes"), "name"), []any(nil))
 	})
+}
+
+func TestSourceObjects(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		r := do(t, e, t1, `{ carriers(first: 10, orderBy: NAME) { nodes {
+			name
+			weather { condition windKph flyable alerts { level message } __typename }
+			again: weather { flyable }
+		} } }`)
+		noErrors(t, r)
+		nodes := r.At("carriers", "nodes")
+		eq(t, "condition", names(nodes, "weather"), []any{
+			map[string]any{"condition": "CLEAR", "windKph": 12.0, "flyable": true, "alerts": []any{}, "__typename": "Weather"},
+			map[string]any{"condition": "RAIN", "windKph": 35.0, "flyable": false, "__typename": "Weather", "alerts": []any{
+				map[string]any{"level": "WARNING", "message": "強風"}, map[string]any{"level": "ADVISORY", "message": "大雨"},
+			}},
+			map[string]any{"condition": "RAIN", "windKph": 35.0, "flyable": false, "__typename": "Weather", "alerts": []any{
+				map[string]any{"level": "WARNING", "message": "強風"}, map[string]any{"level": "ADVISORY", "message": "大雨"},
+			}},
+		})
+		eq(t, "alias", r.At("carriers", "nodes", 0, "again", "flyable"), true)
+		// 3 件のキャリアは 2 地点。エイリアスがあっても天気サービスは 1 回、SQL はキャリアの 1 回だけ
+		if e.weather.Calls != 1 || len(e.weather.Points[0]) != 2 {
+			t.Errorf("weather calls = %d %v", e.weather.Calls, e.weather.Points)
+		}
+		if n := e.rec.FetchCount("", ""); n != 1 {
+			t.Errorf("fetches = %d, want 1", n)
+		}
+
+		// 結果が無ければ null（エラーなし）
+		r = do(t, e, t2, `{ carriers { nodes { name weather { condition } } } }`)
+		noErrors(t, r)
+		eq(t, "t2 weather", r.At("carriers", "nodes", 0, "weather"), nil)
+	})
+
+	// サービスが落ちていれば weather だけが null になる
+	e := newEnv(t, memoryBackend())
+	e.weather.Down = true
+	r := do(t, e, t1, `{ carrier(id: "1") { name weather { condition } } }`)
+	eq(t, "name", r.At("carrier", "name"), "Alpha")
+	eq(t, "weather", r.At("carrier", "weather"), nil)
+	if got := codes(r); len(got) != 1 || got[0] != "INTERNAL_SERVER_ERROR@carrier.weather" {
+		t.Errorf("errors = %v", got)
+	}
 }

@@ -121,11 +121,14 @@ func (d *debugCollector) plan(p *queryPlan) {
 		return
 	}
 	d.out.Depth, d.out.Aliases = p.depth, p.aliases
-	origins := map[originKind]string{originLookup: "lookup", originList: "list", originRelation: "relation"}
+	origins := map[originKind]string{originLookup: "lookup", originList: "list", originRelation: "relation", originNested: "nested"}
 	for _, s := range p.sets {
-		ds := DebugSet{ID: s.id, Level: s.level, Table: s.table.name, Type: s.obj.gqlName, Origin: origins[s.origin], Columns: s.cols}
+		ds := DebugSet{ID: s.id, Level: s.level, Type: s.obj.gqlName, Origin: origins[s.origin], Columns: s.cols}
+		if s.table != nil {
+			ds.Table = s.table.name
+		}
 		if s.rel != nil {
-			ds.Origin = fmt.Sprintf("relation from set %d", s.parent.id)
+			ds.Origin = fmt.Sprintf("%s from set %d", origins[s.origin], s.parent.id)
 		}
 		if s.page != nil {
 			ds.Page = s.page.key()
