@@ -51,8 +51,8 @@ type Stats struct {
 	Fetches    int // Store の呼び出し回数（Fetch・CountBy・Count）
 	BatchCalls int // Batch 関数の呼び出し回数
 	CacheHit   bool
-	PlanCached bool // 計画をキャッシュから再利用した
-	PrunedRows int  // Non-Null の失敗で null になると確定したため、子を取得しなかった行の数
+	PlanCached bool  // 計画をキャッシュから再利用した
+	PrunedRows int   // Non-Null の失敗で null になると確定したため、子を取得しなかった行の数
 	Cost       int64 // 計画から見積もったコスト（Config.MaxCost と比べる値）
 }
 

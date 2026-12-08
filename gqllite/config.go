@@ -92,12 +92,12 @@ func DevelopmentConfig() Config {
 // Validate は明らかに不正な値を起動時に弾く。
 func (c Config) Validate() error {
 	positive := map[string]int{
-		"MaxDepth":        c.MaxDepth,
-		"MaxAliases":      c.MaxAliases,
-		"MaxPageSize":     c.MaxPageSize,
-		"DefaultPageSize": c.DefaultPageSize,
-		"DBConcurrency":   c.DBConcurrency,
-		"BatchMaxKeys":    c.BatchMaxKeys,
+		"MaxDepth":         c.MaxDepth,
+		"MaxAliases":       c.MaxAliases,
+		"MaxPageSize":      c.MaxPageSize,
+		"DefaultPageSize":  c.DefaultPageSize,
+		"DBConcurrency":    c.DBConcurrency,
+		"BatchMaxKeys":     c.BatchMaxKeys,
 		"CostListEstimate": c.CostListEstimate,
 	}
 	for name, v := range positive {
