@@ -8,6 +8,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/domain"
 	"github.com/aq35/gqllite-lab/example/carrier/eta"
 	"github.com/aq35/gqllite-lab/example/carrier/licensing"
+	"github.com/aq35/gqllite-lab/example/carrier/schema"
 	"github.com/aq35/gqllite-lab/gqllite"
 )
 
@@ -73,6 +74,17 @@ func Register(r *gqllite.Registry, svc Services) {
 	displayName := gqllite.Derive2(carrierName, carrierCode, domain.DisplayName)
 	canDispatch := gqllite.Derive2(carrierStatus, carrierBattery, domain.CanDispatch)
 
+	// 入力が多い計算は、型付きの入力構造体で受け取る（宣言していない入力は構造体に無いので読めない）
+	type readinessIn struct {
+		CanDispatch    bool // 計算の入力は順番で対応する
+		Status         domain.Status
+		Battery        int
+		MountedDroneID *int64
+	}
+	readiness := gqllite.DeriveStruct(func(in readinessIn) (string, error) {
+		return domain.Readiness(in.CanDispatch, in.Status, in.Battery, in.MountedDroneID), nil
+	}, canDispatch, carrierStatus, carrierBattery, carrierMounted)
+
 	// 外部サービスの一括取得
 	etaQuery := gqllite.Derive3(carrierID, carrierLat, carrierLng,
 		func(id int64, lat, lng float64) eta.Query { return eta.Query{CarrierID: id, Lat: lat, Lng: lng} })
@@ -86,41 +98,42 @@ func Register(r *gqllite.Registry, svc Services) {
 		func(id int64, lat, lng float64) eta.Query { return eta.Query{CarrierID: id, Lat: lat, Lng: lng} })
 	etaTo := gqllite.Batch("eta.EstimateBatch(to)", etaToQuery, ETABatch(etaClient), gqllite.Timeout(ETATimeout))
 
-	c := gqllite.Bind(r, "Carrier", carriers)
-	c.Field("id", carrierID)
-	c.Field("name", carrierName)
-	c.Field("displayName", displayName)
-	c.Field("status", carrierStatus)
-	c.Field("battery", carrierBattery)
-	c.Field("canDispatch", canDispatch)
-	c.Field("estimatedArrival", arrival)
-	c.Field("distanceKm", distance)
-	c.Field("etaTo", etaTo)
-	c.Field("createdAt", carrierCreatedAt)
-	c.Field("model", gqllite.BelongsTo(carrierModel, models, modelCode))
-	c.Field("mountedDrone", gqllite.BelongsToOpt(carrierMounted, drones, droneID))
-	c.Field("drones", gqllite.HasMany(carrierID, drones, droneCarrierID,
+	c := gqllite.Bind(r, schema.TypeCarrier, carriers)
+	c.Field(schema.Carrier.ID, carrierID)
+	c.Field(schema.Carrier.Name, carrierName)
+	c.Field(schema.Carrier.DisplayName, displayName)
+	c.Field(schema.Carrier.Status, carrierStatus)
+	c.Field(schema.Carrier.Battery, carrierBattery)
+	c.Field(schema.Carrier.CanDispatch, canDispatch)
+	c.Field(schema.Carrier.Readiness, readiness)
+	c.Field(schema.Carrier.EstimatedArrival, arrival)
+	c.Field(schema.Carrier.DistanceKm, distance)
+	c.Field(schema.Carrier.ETATo, etaTo)
+	c.Field(schema.Carrier.CreatedAt, carrierCreatedAt)
+	c.Field(schema.Carrier.Model, gqllite.BelongsTo(carrierModel, models, modelCode))
+	c.Field(schema.Carrier.MountedDrone, gqllite.BelongsToOpt(carrierMounted, drones, droneID))
+	c.Field(schema.Carrier.Drones, gqllite.HasMany(carrierID, drones, droneCarrierID,
 		gqllite.OrderBy(droneCreatedAt.Asc()), gqllite.MaxFirst(50)))
-	c.Field("pilots", gqllite.HasMany(carrierID, pilots, pilotCarrierID, gqllite.OrderBy(pilotID.Asc())))
-	c.Field("internalSecretCode", carrierSecret, gqllite.RequireRole("ADMIN"))
+	c.Field(schema.Carrier.Pilots, gqllite.HasMany(carrierID, pilots, pilotCarrierID, gqllite.OrderBy(pilotID.Asc())))
+	c.Field(schema.Carrier.InternalSecretCode, carrierSecret, gqllite.RequireRole("ADMIN"))
 
-	d := gqllite.Bind(r, "Drone", drones)
-	d.Field("id", droneID)
-	d.Field("name", droneName)
-	d.Field("battery", droneBattery)
-	d.Field("batteryLevel", gqllite.Derive1(droneBattery, domain.BatteryLevel))
-	d.Field("createdAt", droneCreatedAt)
-	d.Field("carrier", gqllite.BelongsTo(droneCarrierID, carriers, carrierID))
+	d := gqllite.Bind(r, schema.TypeDrone, drones)
+	d.Field(schema.Drone.ID, droneID)
+	d.Field(schema.Drone.Name, droneName)
+	d.Field(schema.Drone.Battery, droneBattery)
+	d.Field(schema.Drone.BatteryLevel, gqllite.Derive1(droneBattery, domain.BatteryLevel))
+	d.Field(schema.Drone.CreatedAt, droneCreatedAt)
+	d.Field(schema.Drone.Carrier, gqllite.BelongsTo(droneCarrierID, carriers, carrierID))
 
-	m := gqllite.Bind(r, "Model", models)
-	m.Field("code", modelCode)
-	m.Field("name", modelName)
-	m.Field("maxPayloadKg", modelPayload)
+	m := gqllite.Bind(r, schema.TypeModel, models)
+	m.Field(schema.Model.Code, modelCode)
+	m.Field(schema.Model.Name, modelName)
+	m.Field(schema.Model.MaxPayloadKg, modelPayload)
 
-	p := gqllite.Bind(r, "Pilot", pilots)
-	p.Field("id", pilotID)
-	p.Field("name", pilotName)
-	p.Field("license", pilotLicense)
+	p := gqllite.Bind(r, schema.TypePilot, pilots)
+	p.Field(schema.Pilot.ID, pilotID)
+	p.Field(schema.Pilot.Name, pilotName)
+	p.Field(schema.Pilot.License, pilotLicense)
 	// 一括照会の API が無いので LoadEach（免許番号ごとに 1 回。N+1 防止の保証範囲外であることを承知で使う）
 	licenseNo := gqllite.Derive1(pilotLicense, func(l *string) string {
 		if l == nil {
@@ -128,7 +141,7 @@ func Register(r *gqllite.Registry, svc Services) {
 		}
 		return *l
 	})
-	p.Field("licenseStatus", gqllite.LoadEach("licensing.Status", licenseNo,
+	p.Field(schema.Pilot.LicenseStatus, gqllite.LoadEach("licensing.Status", licenseNo,
 		func(ctx context.Context, req gqllite.LoadRequest[string]) (string, bool, error) {
 			if req.Key == "" {
 				return "", false, nil
@@ -137,7 +150,7 @@ func Register(r *gqllite.Registry, svc Services) {
 		}))
 
 	q := r.Query()
-	q.Field("carrier", gqllite.Lookup(carriers, carrierID, "id"))
-	q.Field("drone", gqllite.Lookup(drones, droneID, "id"))
-	q.Field("carriers", gqllite.List(carriers, gqllite.OrderBy(carrierCreatedAt.Desc()), gqllite.MaxFirst(50)))
+	q.Field(schema.Query.Carrier, gqllite.Lookup(carriers, carrierID, "id"))
+	q.Field(schema.Query.Drone, gqllite.Lookup(drones, droneID, "id"))
+	q.Field(schema.Query.Carriers, gqllite.List(carriers, gqllite.OrderBy(carrierCreatedAt.Desc()), gqllite.MaxFirst(50)))
 }

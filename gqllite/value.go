@@ -434,6 +434,66 @@ func DeriveRow[T, R any](requires []Input[T], fn func(Row[T]) (R, error)) Value[
 	})
 }
 
+// ---- 型付きの入力構造体 ----
+
+// DeriveStruct は宣言した入力を構造体 In に詰めて fn に渡す計算。入力が多いときに DeriveRow の代わりに使う。
+//
+//	type dispatchIn struct {
+//	    Status  domain.Status // 列の入力は、フィールド名を列の Go のフィールド名と同じにする
+//	    Battery int
+//	    ETA     gqllite.Maybe[time.Time] `gqllite:"eta"` // 列以外の入力は順番で対応する（タグは説明用）
+//	}
+//	v := gqllite.DeriveStruct(func(in dispatchIn) (bool, error) { ... }, carrierStatus, carrierBattery, arrival)
+//
+// fn は In のフィールドしか読めないので、宣言していない入力へのアクセスはコンパイルエラーになる（DeriveRow の Get は実行時エラー）。
+// In のフィールドの数・順番・型と入力の対応、列の入力の名前の一致は、起動時に検証する。
+func DeriveStruct[T, In, R any](fn func(In) (R, error), inputs ...Input[T]) Value[T, R] {
+	nodes := make([]*node, len(inputs))
+	for i, in := range inputs {
+		nodes[i] = in.inputFor(nil)
+	}
+	it := typeOf[In]()
+	v := derive[T, R]("DeriveStruct", nodes, func(x []any) (any, error) {
+		in := reflect.New(it).Elem()
+		for i, val := range x {
+			if val != nil {
+				in.Field(i).Set(reflect.ValueOf(val))
+			}
+		}
+		return fn(in.Interface().(In))
+	})
+	v.valueNode().err = checkInputStruct(it, nodes)
+	return v
+}
+
+func checkInputStruct(it reflect.Type, nodes []*node) error {
+	if it.Kind() != reflect.Struct {
+		return fmt.Errorf("gqllite: DeriveStruct: %s is not a struct", it)
+	}
+	if it.NumField() != len(nodes) {
+		return fmt.Errorf("gqllite: DeriveStruct: %s has %d fields but %d inputs are declared", it, it.NumField(), len(nodes))
+	}
+	for i, n := range nodes {
+		f := it.Field(i)
+		if !f.IsExported() {
+			return fmt.Errorf("gqllite: DeriveStruct: %s.%s must be exported", it, f.Name)
+		}
+		if f.Type != n.out {
+			return fmt.Errorf("gqllite: DeriveStruct: %s.%s is %s but input %d (%s) is %s", it, f.Name, f.Type, i+1, n, n.out)
+		}
+		if n.kind == nColumn {
+			name := f.Name
+			if tag := f.Tag.Get("gqllite"); tag != "" {
+				name = tag
+			}
+			if name != n.field {
+				return fmt.Errorf("gqllite: DeriveStruct: %s.%s receives column %s; name the field %s (or tag it `gqllite:\"%s\"`)", it, f.Name, n, n.field, n.field)
+			}
+		}
+	}
+	return nil
+}
+
 // ---- 一括取得（Batch）----
 
 // Maybe は「結果が無いことがある」値。結果なしを型で区別し、ゼロ値と取り違えないようにする。

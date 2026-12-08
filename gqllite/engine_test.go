@@ -301,3 +301,41 @@ type Item { id: ID! a(x: Int!): Int! b(x: Int): Int c(x: Int!, unused: Int): Int
 		}
 	}
 }
+
+func TestDeriveStructValidation(t *testing.T) {
+	type ok struct {
+		Name  string
+		Price int
+	}
+	type swapped struct {
+		Price string
+		Name  int
+	}
+	type renamed struct {
+		Title string
+		Price int
+	}
+	type short struct{ Name string }
+	r, _ := gqllite.NewRegistry(`type Query { item(id: ID!): Item } type Item { id: ID! a: String! b: String! c: String! d: String! }`)
+	items := gqllite.NewTable(r, "items", itemID, itemTenant)
+	o := gqllite.Bind(r, "Item", items)
+	o.Field("id", itemID)
+	o.Field("a", gqllite.DeriveStruct(func(in ok) (string, error) { return in.Name, nil }, itemName, itemPrice))
+	o.Field("b", gqllite.DeriveStruct(func(in swapped) (string, error) { return "", nil }, itemName, itemPrice))
+	o.Field("c", gqllite.DeriveStruct(func(in renamed) (string, error) { return "", nil }, itemName, itemPrice))
+	o.Field("d", gqllite.DeriveStruct(func(in short) (string, error) { return "", nil }, itemName, itemPrice))
+	r.Query().Field("item", gqllite.Lookup(items, itemID, "id"))
+	_, err := gqllite.New(r, sqlrepo.NewMemory(nil), gqllite.DefaultConfig(), quiet())
+	if err == nil {
+		t.Fatal("expected errors")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "gqllite_test.ok") {
+		t.Errorf("valid struct rejected: %v", msg)
+	}
+	for _, want := range []string{"swapped.Price receives column item.Name", "renamed.Title receives column item.Name", "short has 1 fields but 2 inputs"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("missing %q in:\n%s", want, msg)
+		}
+	}
+}

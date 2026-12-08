@@ -28,6 +28,8 @@ type Carrier {
   battery: Int!
   "出動可能か（稼働中かつバッテリー 30% 以上）"
   canDispatch: Boolean!
+  "出動準備の状況（READY / NEEDS_DRONE / LOW_BATTERY / UNAVAILABLE）"
+  readiness: String!
   "到着予定時刻。予測できない場合は null"
   estimatedArrival: DateTime
   "指定地点までの直線距離（km）"

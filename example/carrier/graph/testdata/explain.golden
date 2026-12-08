@@ -25,6 +25,8 @@ Carrier.battery  [column]
     columns  carriers.battery_pct
 Carrier.canDispatch  [computed]
     columns  carriers.battery_pct, carriers.status
+Carrier.readiness  [computed]
+    columns  carriers.battery_pct, carriers.mounted_drone_id, carriers.status
 Carrier.estimatedArrival  [batch]
     columns  carriers.id, carriers.lat, carriers.lng
     batches  eta.EstimateBatch
@@ -76,7 +78,7 @@ Pilot.licenseStatus  [loadEach]
     loaders  licensing.Status
 
 # Column -> public fields
-carriers.battery_pct             Carrier.battery, Carrier.canDispatch
+carriers.battery_pct             Carrier.battery, Carrier.canDispatch, Carrier.readiness
 carriers.code                    Carrier.displayName
 carriers.created_at              Carrier.createdAt
 carriers.id                      Carrier.id, Carrier.estimatedArrival, Carrier.etaTo, Carrier.drones, Carrier.pilots
@@ -84,9 +86,9 @@ carriers.internal_secret_code    Carrier.internalSecretCode [ADMIN]
 carriers.lat                     Carrier.estimatedArrival, Carrier.distanceKm
 carriers.lng                     Carrier.estimatedArrival, Carrier.distanceKm
 carriers.model_code              Carrier.model
-carriers.mounted_drone_id        Carrier.mountedDrone
+carriers.mounted_drone_id        Carrier.readiness, Carrier.mountedDrone
 carriers.name                    Carrier.name, Carrier.displayName
-carriers.status                  Carrier.status, Carrier.canDispatch
+carriers.status                  Carrier.status, Carrier.canDispatch, Carrier.readiness
 drones.battery                   Drone.battery, Drone.batteryLevel
 drones.carrier_id                Drone.carrier
 drones.created_at                Drone.createdAt

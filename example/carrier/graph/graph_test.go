@@ -21,6 +21,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/graph"
 	"github.com/aq35/gqllite-lab/example/carrier/licensing"
 	"github.com/aq35/gqllite-lab/gqllite"
+	"github.com/aq35/gqllite-lab/gqllite/gen"
 	"github.com/aq35/gqllite-lab/gqllite/gqltest"
 	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
 )
@@ -743,5 +744,28 @@ func TestSensitiveColumnsOnlyReachAdmins(t *testing.T) {
 				t.Errorf("%s flows into %s, which is not restricted to ADMIN", col, f)
 			}
 		}
+	}
+}
+
+func TestReadiness(t *testing.T) {
+	e := newEnv(t, memoryBackend())
+	r := do(t, e, t1, `{ carriers { nodes { name readiness } } }`)
+	noErrors(t, r)
+	// Charlie: battery 25 / Bravo: MAINTENANCE / Alpha: ACTIVE・85%・ドローンあり
+	eq(t, "readiness", names(r.At("carriers", "nodes"), "readiness"), []any{"LOW_BATTERY", "UNAVAILABLE", "READY"})
+}
+
+// TestGeneratedFieldsUpToDate は schema/fields_gen.go がスキーマから再生成したものと一致することを確かめる。
+func TestGeneratedFieldsUpToDate(t *testing.T) {
+	want, err := gen.Fields(carrier.SchemaSDL, "schema")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile("../schema/fields_gen.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Error("schema/fields_gen.go is stale; run go generate ./example/carrier")
 	}
 }

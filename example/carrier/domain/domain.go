@@ -78,6 +78,21 @@ func DistanceKm(lat1, lng1, lat2, lng2 float64) float64 {
 	return math.Round(2*r*math.Asin(math.Sqrt(a))*10) / 10
 }
 
+// Readiness は出動準備の状況を返す。
+func Readiness(canDispatch bool, status Status, battery int, mountedDroneID *int64) string {
+	switch {
+	case status != StatusActive:
+		return "UNAVAILABLE"
+	case battery < MinDispatchBattery:
+		return "LOW_BATTERY"
+	case mountedDroneID == nil:
+		return "NEEDS_DRONE"
+	case canDispatch:
+		return "READY"
+	}
+	return "UNAVAILABLE"
+}
+
 // BatteryLevel はバッテリー残量の区分を返す。
 func BatteryLevel(pct int) string {
 	switch {
