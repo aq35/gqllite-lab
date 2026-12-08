@@ -626,9 +626,9 @@ func (st *execState) fetchGroup(g *fetchGroup) {
 	case fetchMany:
 		spec.WhereIn(g.col, g.keys).OrderBy(g.order...)
 	case fetchPage:
-		spec.WhereIn(g.col, g.keys).OrderBy(g.order...).After(g.page.after).PerPartition(g.col, g.page.first+1)
+		spec.WhereIn(g.col, g.keys).Where(g.page.where...).OrderBy(g.order...).After(g.page.after).PerPartition(g.col, g.page.first+1)
 	case fetchRoot:
-		spec.OrderBy(g.order...).After(g.page.after).Limit(g.page.first + 1)
+		spec.Where(g.page.where...).OrderBy(g.order...).After(g.page.after).Limit(g.page.first + 1)
 	}
 	start := time.Now()
 	g.rows, g.err = store.Fetch(st.ctx, spec)
@@ -641,6 +641,7 @@ func (st *execState) fetchGroup(g *fetchGroup) {
 		g.cntErr = err
 		return
 	}
+	cs.Where(g.page.where...)
 	switch g.kind {
 	case fetchPage:
 		cs.WhereIn(g.col, g.keys)

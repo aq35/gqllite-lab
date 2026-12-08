@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -47,6 +48,9 @@ func (m *Memory) filtered(q *QuerySpec) ([]map[string]any, error) {
 			continue
 		}
 		if len(q.after) > 0 && !afterCursor(r, q.order, q.after) {
+			continue
+		}
+		if !matchConds(r, q.conds) {
 			continue
 		}
 		out = append(out, r)
@@ -144,6 +148,42 @@ func (m *Memory) Count(_ context.Context, q *QuerySpec) (int64, error) {
 		return 0, err
 	}
 	return int64(len(rows)), nil
+}
+
+// matchConds は Where の条件を評価する。CONTAINS は MySQL の既定の照合順序に合わせて大文字・小文字を区別しない。
+func matchConds(r map[string]any, conds []Cond) bool {
+	for _, c := range conds {
+		v := r[c.Column]
+		if v == nil {
+			return false // SQL の NULL との比較は偽
+		}
+		ok := false
+		switch c.Op {
+		case OpEq:
+			ok = compare(v, c.Value) == 0
+		case OpGte:
+			ok = compare(v, c.Value) >= 0
+		case OpLte:
+			ok = compare(v, c.Value) <= 0
+		case OpGt:
+			ok = compare(v, c.Value) > 0
+		case OpLt:
+			ok = compare(v, c.Value) < 0
+		case OpIn:
+			for _, x := range c.Values {
+				if compare(v, x) == 0 {
+					ok = true
+					break
+				}
+			}
+		case OpContains:
+			ok = strings.Contains(strings.ToLower(KeyString(v)), strings.ToLower(c.Value.(string)))
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func project(r map[string]any, cols []string) map[string]any {

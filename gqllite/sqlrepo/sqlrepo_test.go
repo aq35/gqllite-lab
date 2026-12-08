@@ -180,3 +180,55 @@ func TestUnscopedTable(t *testing.T) {
 		t.Errorf("count = %s", st.SQL)
 	}
 }
+
+func TestWhereConditions(t *testing.T) {
+	tbl := testTable(t)
+	q, _ := tbl.Spec(t1(t), []string{"id"})
+	q.Where(
+		Cond{Column: "carrier_id", Op: OpIn, Values: []any{int64(1), int64(2)}},
+		Cond{Column: "name", Op: OpContains, Value: `50%_off\`},
+		Cond{Column: "id", Op: OpGte, Value: int64(3)},
+	).OrderBy(Order{Column: "id"}).Limit(5)
+	sts, err := q.SelectStatements(500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "SELECT `id` FROM `drones` WHERE `tenant_id` = ? AND `carrier_id` IN (?, ?) AND `name` LIKE ? AND `id` >= ? ORDER BY `id` ASC LIMIT ?"
+	if sts[0].SQL != want {
+		t.Errorf("SQL = %s", sts[0].SQL)
+	}
+	if got := sts[0].Args[3]; got != `%50\%\_off\\%` {
+		t.Errorf("LIKE pattern = %q (wildcards must be escaped)", got)
+	}
+	// 件数にも絞り込みが入る
+	cnt, _ := q.CountStatement()
+	if !strings.Contains(cnt.SQL, "`name` LIKE ?") {
+		t.Errorf("count SQL = %s", cnt.SQL)
+	}
+	// 空の IN は「一致なし」
+	q, _ = tbl.Spec(t1(t), []string{"id"})
+	sts, _ = q.Where(Cond{Column: "carrier_id", Op: OpIn}).SelectStatements(500)
+	if !strings.Contains(sts[0].SQL, "1 = 0") {
+		t.Errorf("empty IN: %s", sts[0].SQL)
+	}
+	// 許可リストに無い列・知らない演算子は拒否する
+	q, _ = tbl.Spec(t1(t), []string{"id"})
+	if _, err := q.Where(Cond{Column: "secret", Op: OpEq, Value: 1}).SelectStatements(500); err == nil {
+		t.Error("disallowed column accepted")
+	}
+	q, _ = tbl.Spec(t1(t), []string{"id"})
+	if _, err := q.Where(Cond{Column: "id", Op: "; DROP", Value: 1}).SelectStatements(500); err == nil {
+		t.Error("unknown operator accepted")
+	}
+
+	m := NewMemory(map[string][]map[string]any{"drones": {
+		{"id": int64(1), "tenant_id": "t1", "carrier_id": int64(1), "name": "Alpha"},
+		{"id": int64(2), "tenant_id": "t1", "carrier_id": int64(2), "name": "alps"},
+		{"id": int64(3), "tenant_id": "t1", "carrier_id": int64(3), "name": "beta"},
+	}})
+	q, _ = tbl.Spec(t1(t), []string{"id"})
+	rows, _ := m.Fetch(context.Background(), q.Where(Cond{Column: "name", Op: OpContains, Value: "AL"}, Cond{Column: "carrier_id", Op: OpLt, Value: int64(3)}))
+	if len(rows) != 2 {
+		t.Errorf("memory rows = %v", rows)
+	}
+}

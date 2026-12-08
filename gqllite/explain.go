@@ -25,6 +25,9 @@ type FieldExplain struct {
 	Loaders     []string // 推移的に使う LoadEach（N+1 防止の保証範囲外）
 	Args        []string // 使う引数
 	Target      string   // リレーション・Query の取得先テーブル
+	// Filters は一覧の絞り込み・並び順の引数（"arg: table.column op"）。
+	// 結果に列の値を出さなくても、絞り込みで値を推測できるので、列の流れ先として数える。
+	Filters []string
 }
 
 // TableExplain はテーブル 1 つ分。
@@ -109,6 +112,7 @@ func (e *Engine) Explain() *Explanation {
 				roots = append(roots, o.n)
 			}
 			collect(&fe, roots...)
+			fe.Filters = listFilters(rf.list, rf.table)
 		}
 		ex.Fields = append(ex.Fields, fe)
 	}
@@ -142,6 +146,7 @@ func (e *Engine) Explain() *Explanation {
 				fe.Kind, fe.Target = "belongsTo", rel.child.name
 				if rel.kind == relHasMany {
 					fe.Kind = "hasMany"
+					fe.Filters = listFilters(rel.list, rel.child)
 				}
 				collect(&fe, rel.parentKey)
 			}
@@ -154,17 +159,46 @@ func (e *Engine) Explain() *Explanation {
 	return ex
 }
 
+func listFilters(l listOpts, t *tableDef) []string {
+	var out []string
+	for _, f := range l.filters {
+		out = append(out, fmt.Sprintf("%s: %s.%s %s", f.arg, t.name, f.col.column, f.op))
+	}
+	if s := l.sort; s != nil {
+		keys := make([]string, 0, len(s.options))
+		for k := range s.options {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			for _, o := range s.options[k] {
+				out = append(out, fmt.Sprintf("%s=%s: %s.%s ORDER", s.arg, k, t.name, o.n.column))
+			}
+		}
+	}
+	return out
+}
+
 // ColumnFlows は列ごとに、その列が（推移的に）流れ込む公開フィールドを返す。
 // RequireRole の付いたフィールドは "Type.field [ROLE]" の形になる。
 func (ex *Explanation) ColumnFlows() map[string][]string {
 	out := map[string][]string{}
 	for _, f := range ex.Fields {
-		if f.Kind == "list" || f.Kind == "lookup" {
-			continue
-		}
 		label := f.Type + "." + f.Field
 		if f.Role != "" {
 			label += " [" + f.Role + "]"
+		}
+		seen := map[string]bool{}
+		for _, flt := range f.Filters {
+			// "arg: table.column op" → table.column
+			c := strings.Fields(flt[strings.Index(flt, ": ")+2:])[0]
+			if !seen[c] {
+				seen[c] = true
+				out[c] = append(out[c], label+" (filter)")
+			}
+		}
+		if f.Kind == "list" || f.Kind == "lookup" {
+			continue
 		}
 		for _, c := range f.Columns {
 			out[c] = append(out[c], label)
@@ -203,6 +237,7 @@ func (ex *Explanation) Text() string {
 		line("batches", f.Batches)
 		line("loaders", f.Loaders)
 		line("args", f.Args)
+		line("filters", f.Filters)
 	}
 	b.WriteString("\n# Column -> public fields\n")
 	flows := ex.ColumnFlows()

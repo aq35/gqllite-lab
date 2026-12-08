@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"reflect"
 	"sort"
@@ -89,17 +90,26 @@ type pageArgs struct {
 	after    []any
 	afterRaw string
 	order    []sqlrepo.Order
+	where    []sqlrepo.Cond // Filter の引数から作った絞り込み
 }
 
 func (p *pageArgs) key() string {
 	if p == nil {
 		return ""
 	}
-	parts := make([]string, len(p.order))
-	for i, o := range p.order {
+	conds := make([]string, len(p.where))
+	for i, c := range p.where {
+		conds[i] = c.String()
+	}
+	return fmt.Sprintf("first=%d|after=%s|order=%s|where=%s", p.first, p.afterRaw, orderKey(p.order), strings.Join(conds, " AND "))
+}
+
+func orderKey(order []sqlrepo.Order) string {
+	parts := make([]string, len(order))
+	for i, o := range order {
 		parts[i] = o.String()
 	}
-	return fmt.Sprintf("first=%d|after=%s|order=%s", p.first, p.afterRaw, strings.Join(parts, ","))
+	return strings.Join(parts, ",")
 }
 
 // ==== レスポンス計画（ResponsePlan）====
@@ -646,16 +656,74 @@ func (p *planner) pageArgs(g *fieldGroup, l listOpts, t *tableDef, args map[stri
 		}
 		first = int(n)
 	}
-	page := &pageArgs{first: first, order: l.sqlOrder(t)}
+	order := l.order
+	if s := l.sort; s != nil {
+		if v, ok := args[s.arg].(string); ok {
+			order = s.options[v] // 列挙型の値は検証済み
+		}
+	}
+	page := &pageArgs{first: first, order: sqlOrder(order, t)}
+	for _, f := range l.filters {
+		v, ok := args[f.arg]
+		if !ok || v == nil {
+			continue // 省略・null なら絞り込まない
+		}
+		c, err := filterCond(f, v)
+		if err != nil {
+			return nil, p.errAt(g, NewError(CodeBadUserInput, "argument %s: %v", f.arg, err))
+		}
+		page.where = append(page.where, c)
+	}
 	if v, ok := args["after"]; ok && v != nil {
 		s, _ := v.(string)
-		vals, err := decodeCursor(s, len(page.order))
+		vals, err := decodeCursor(s, page.order)
 		if err != nil {
 			return nil, p.errAt(g, NewError(CodeBadUserInput, "invalid cursor"))
 		}
 		page.after, page.afterRaw = vals, s
 	}
 	return page, nil
+}
+
+// filterCond は引数の値を列の Go の型に変換して、絞り込み条件を作る。
+func filterCond(f filterDef, v any) (sqlrepo.Cond, error) {
+	conv := func(x any) (any, error) {
+		d, err := f.col.decode(x)
+		if err != nil {
+			return nil, err
+		}
+		k, ok := plainKey(d)
+		if !ok {
+			return nil, fmt.Errorf("is null")
+		}
+		return k, nil
+	}
+	c := sqlrepo.Cond{Column: f.col.column, Op: f.op}
+	if f.op == sqlrepo.OpIn {
+		list, _ := v.([]any)
+		for _, x := range list {
+			k, err := conv(x)
+			if err != nil {
+				return c, err
+			}
+			c.Values = append(c.Values, k)
+		}
+		return c, nil
+	}
+	if f.op == sqlrepo.OpContains {
+		s, ok := v.(string)
+		if !ok {
+			return c, fmt.Errorf("must be a string")
+		}
+		c.Value = s
+		return c, nil
+	}
+	k, err := conv(v)
+	if err != nil {
+		return c, err
+	}
+	c.Value = k
+	return c, nil
 }
 
 // lookupKey は引数の値を、検索する列の Go の型（string 系か int 系）に変換する。
@@ -710,10 +778,21 @@ func intArg(v any) (int64, bool) {
 }
 
 // ==== カーソル ====
+//
+// カーソルは [並び順の指紋, 並び順の列の値...] を JSON にして base64url にしたもの。
+// 並び順（SortBy）が違うカーソルを渡されたら BAD_USER_INPUT にする（別の並び順の位置で続きを取ると結果が壊れる）。
+
+func orderSig(order []sqlrepo.Order) string {
+	h := fnv.New32a()
+	h.Write([]byte(orderKey(order)))
+	return strconv.FormatUint(uint64(h.Sum32()), 36)
+}
 
 func encodeCursor(row map[string]any, order []sqlrepo.Order) string {
-	vals := make([]any, len(order))
+	vals := make([]any, len(order)+1)
+	vals[0] = orderSig(order)
 	for i, o := range order {
+		i := i + 1
 		switch x := row[o.Column].(type) {
 		case time.Time:
 			vals[i] = x.UTC().Format(sqlrepo.TimeLayout)
@@ -727,7 +806,8 @@ func encodeCursor(row map[string]any, order []sqlrepo.Order) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func decodeCursor(s string, n int) ([]any, error) {
+func decodeCursor(s string, order []sqlrepo.Order) ([]any, error) {
+	n := len(order) + 1
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
 		return nil, err
@@ -741,6 +821,10 @@ func decodeCursor(s string, n int) ([]any, error) {
 	if len(vals) != n {
 		return nil, fmt.Errorf("cursor has %d values, want %d", len(vals), n)
 	}
+	if sig, _ := vals[0].(string); sig != orderSig(order) {
+		return nil, fmt.Errorf("cursor belongs to another order")
+	}
+	vals = vals[1:]
 	for i, v := range vals {
 		switch x := v.(type) {
 		case json.Number:

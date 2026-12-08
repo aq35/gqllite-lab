@@ -113,7 +113,8 @@ func Register(r *gqllite.Registry, svc Services) {
 	c.Field(schema.Carrier.Model, gqllite.BelongsTo(carrierModel, models, modelCode))
 	c.Field(schema.Carrier.MountedDrone, gqllite.BelongsToOpt(carrierMounted, drones, droneID))
 	c.Field(schema.Carrier.Drones, gqllite.HasMany(carrierID, drones, droneCarrierID,
-		gqllite.OrderBy(droneCreatedAt.Asc()), gqllite.MaxFirst(50)))
+		gqllite.OrderBy(droneCreatedAt.Asc()), gqllite.MaxFirst(50),
+		gqllite.Filter("minBattery", gqllite.Gte(droneBattery))))
 	c.Field(schema.Carrier.Pilots, gqllite.HasMany(carrierID, pilots, pilotCarrierID, gqllite.OrderBy(pilotID.Asc())))
 	c.Field(schema.Carrier.InternalSecretCode, carrierSecret, gqllite.RequireRole("ADMIN"))
 
@@ -152,5 +153,15 @@ func Register(r *gqllite.Registry, svc Services) {
 	q := r.Query()
 	q.Field(schema.Query.Carrier, gqllite.Lookup(carriers, carrierID, "id"))
 	q.Field(schema.Query.Drone, gqllite.Lookup(drones, droneID, "id"))
-	q.Field(schema.Query.Carriers, gqllite.List(carriers, gqllite.OrderBy(carrierCreatedAt.Desc()), gqllite.MaxFirst(50)))
+	q.Field(schema.Query.Carriers, gqllite.List(carriers, gqllite.OrderBy(carrierCreatedAt.Desc()), gqllite.MaxFirst(50),
+		gqllite.Filter("status", gqllite.Eq(carrierStatus)),
+		gqllite.Filter("statusIn", gqllite.In(carrierStatus)),
+		gqllite.Filter("minBattery", gqllite.Gte(carrierBattery)),
+		gqllite.Filter("nameContains", gqllite.Contains(carrierName)),
+		gqllite.SortBy("orderBy", map[string][]gqllite.Order{
+			"NEWEST":       {carrierCreatedAt.Desc()},
+			"OLDEST":       {carrierCreatedAt.Asc()},
+			"NAME":         {carrierName.Asc()},
+			"BATTERY_DESC": {carrierBattery.Desc()},
+		})))
 }

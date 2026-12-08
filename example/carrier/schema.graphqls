@@ -8,8 +8,26 @@ type Query {
   carrier(id: ID!): Carrier
   "ID でドローンを 1 件取得する"
   drone(id: ID!): Drone
-  "キャリアの一覧（新しい順）"
-  carriers(first: Int, after: String): CarrierConnection!
+  "キャリアの一覧（既定は新しい順）。絞り込みの引数は省略すると条件を付けない"
+  carriers(
+    first: Int
+    after: String
+    status: CarrierStatus
+    statusIn: [CarrierStatus!]
+    "バッテリー残量（%）の下限"
+    minBattery: Int
+    "名前の部分一致"
+    nameContains: String
+    orderBy: CarrierOrder
+  ): CarrierConnection!
+}
+
+"キャリアの並び順"
+enum CarrierOrder {
+  NEWEST
+  OLDEST
+  NAME
+  BATTERY_DESC
 }
 
 enum CarrierStatus {
@@ -42,7 +60,7 @@ type Carrier {
   "搭載中のドローン"
   mountedDrone: Drone
   "所属ドローン（ページング）"
-  drones(first: Int, after: String): DroneConnection!
+  drones(first: Int, after: String, minBattery: Int): DroneConnection!
   "所属パイロット"
   pilots: [Pilot!]!
   "管理者だけが読める内部コード"

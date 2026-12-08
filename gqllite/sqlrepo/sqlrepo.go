@@ -103,10 +103,47 @@ func (o Order) String() string {
 	return o.Column + " ASC"
 }
 
+// Op は絞り込み条件の演算子。ここにあるものだけを SQL にする。
+type Op string
+
+const (
+	OpEq       Op = "="
+	OpGte      Op = ">="
+	OpLte      Op = "<="
+	OpGt       Op = ">"
+	OpLt       Op = "<"
+	OpIn       Op = "IN"
+	OpContains Op = "CONTAINS" // 部分一致（LIKE '%値%'。% と _ はエスケープする）
+)
+
+// Cond は絞り込み条件 1 つ。値はすべてプレースホルダで渡す。
+type Cond struct {
+	Column string
+	Op     Op
+	Value  any   // OpIn 以外
+	Values []any // OpIn（0 件なら常に偽）
+}
+
+func (c Cond) String() string {
+	if c.Op == OpIn {
+		return fmt.Sprintf("%s IN %v", c.Column, c.Values)
+	}
+	return fmt.Sprintf("%s %s %v", c.Column, c.Op, c.Value)
+}
+
+func validOp(op Op) bool {
+	switch op {
+	case OpEq, OpGte, OpLte, OpGt, OpLt, OpIn, OpContains:
+		return true
+	}
+	return false
+}
+
 // QuerySpec は検証済みの取得条件。Table.Spec でしか作れない。
 type QuerySpec struct {
 	table   *Table
 	scope   scope.Tenant
+	conds   []Cond
 	columns []string
 	inCol   string
 	inKeys  []any
@@ -143,6 +180,9 @@ func (q *QuerySpec) WhereIn(col string, keys []any) *QuerySpec {
 // OrderBy は並び順を指定する。
 func (q *QuerySpec) OrderBy(o ...Order) *QuerySpec { q.order = o; return q }
 
+// Where は絞り込み条件を追加する（AND で結ぶ）。
+func (q *QuerySpec) Where(conds ...Cond) *QuerySpec { q.conds = append(q.conds, conds...); return q }
+
 // After はカーソル条件（OrderBy と同じ長さの値）を指定する。
 func (q *QuerySpec) After(vals []any) *QuerySpec { q.after = vals; return q }
 
@@ -161,6 +201,7 @@ func (q *QuerySpec) Scope() scope.Tenant      { return q.scope }
 func (q *QuerySpec) Columns() []string        { return append([]string(nil), q.columns...) }
 func (q *QuerySpec) InColumn() string         { return q.inCol }
 func (q *QuerySpec) InKeys() []any            { return q.inKeys }
+func (q *QuerySpec) Conditions() []Cond       { return q.conds }
 func (q *QuerySpec) Ordering() []Order        { return q.order }
 func (q *QuerySpec) AfterValues() []any       { return q.after }
 func (q *QuerySpec) LimitValue() int          { return q.limit }
@@ -183,6 +224,19 @@ func (q *QuerySpec) validate() error {
 	if q.hasIn {
 		if err := check(q.inCol); err != nil {
 			return err
+		}
+	}
+	for _, c := range q.conds {
+		if err := check(c.Column); err != nil {
+			return err
+		}
+		if !validOp(c.Op) {
+			return fmt.Errorf("sqlrepo: unsupported operator %q", c.Op)
+		}
+		if c.Op == OpContains {
+			if _, ok := c.Value.(string); !ok {
+				return fmt.Errorf("sqlrepo: CONTAINS needs a string value")
+			}
 		}
 	}
 	for _, o := range q.order {
@@ -232,6 +286,7 @@ func (q *QuerySpec) SelectStatements(batchSize int) ([]Statement, error) {
 func (q *QuerySpec) where(sb *strings.Builder, args []any, keys []any) []any {
 	var conds []string
 	conds, args = q.table.scopeCond(conds, args, q.scope)
+	conds, args = q.filterConds(conds, args)
 	if q.hasIn {
 		conds = append(conds, quote(q.inCol)+" IN ("+placeholders(len(keys))+")")
 		args = append(args, keys...)
@@ -247,6 +302,31 @@ func (q *QuerySpec) where(sb *strings.Builder, args []any, keys []any) []any {
 	}
 	return args
 }
+
+// filterConds は Where の条件を SQL にする。
+func (q *QuerySpec) filterConds(conds []string, args []any) ([]string, []any) {
+	for _, c := range q.conds {
+		switch c.Op {
+		case OpIn:
+			if len(c.Values) == 0 {
+				conds = append(conds, "1 = 0") // 空のリストに一致する行は無い（空の IN は発行しない）
+				continue
+			}
+			conds = append(conds, quote(c.Column)+" IN ("+placeholders(len(c.Values))+")")
+			args = append(args, c.Values...)
+		case OpContains:
+			conds = append(conds, quote(c.Column)+" LIKE ?")
+			args = append(args, "%"+likeEscaper.Replace(c.Value.(string))+"%")
+		default:
+			conds = append(conds, quote(c.Column)+" "+string(c.Op)+" ?")
+			args = append(args, c.Value)
+		}
+	}
+	return conds, args
+}
+
+// likeEscaper は LIKE のワイルドカードを文字として扱う（MySQL・PostgreSQL の既定のエスケープ文字は \）。
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 // scopeCond はテナント条件を足す（共有テーブルでは足さない）。
 func (t *Table) scopeCond(conds []string, args []any, s scope.Tenant) ([]string, []any) {
@@ -306,6 +386,7 @@ func (q *QuerySpec) CountByStatements(col string, batchSize int) ([]Statement, e
 	var out []Statement
 	for _, chunk := range chunks(q.inKeys, batchSize) {
 		conds, args := t.scopeCond(nil, nil, q.scope)
+		conds, args = q.filterConds(conds, args)
 		conds = append(conds, quote(col)+" IN ("+placeholders(len(chunk))+")")
 		args = append(args, chunk...)
 		out = append(out, Statement{
@@ -324,6 +405,7 @@ func (q *QuerySpec) CountStatement() (Statement, error) {
 	}
 	t := q.table
 	conds, args := t.scopeCond(nil, nil, q.scope)
+	conds, args = q.filterConds(conds, args)
 	sql := "SELECT COUNT(*) AS `__count` FROM " + quote(t.name)
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")

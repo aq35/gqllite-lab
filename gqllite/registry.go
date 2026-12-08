@@ -217,6 +217,67 @@ type listOpts struct {
 	order        []Order
 	maxFirst     int
 	defaultFirst int
+	filters      []filterDef
+	sort         *sortDef
+}
+
+// filterDef は引数 arg の値で列を絞り込む条件。
+type filterDef struct {
+	arg string
+	col *node
+	op  sqlrepo.Op
+}
+
+// sortDef は列挙型の引数 arg で並び順を選ばせる設定。
+type sortDef struct {
+	arg     string
+	options map[string][]Order
+}
+
+// FilterCond は一覧の絞り込みに使う「列と演算子」。Eq・In などで作り、Filter で引数に結び付ける。
+type FilterCond[T any] struct {
+	col *node
+	op  sqlrepo.Op
+}
+
+// Eq は「列 = 引数」。
+func Eq[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpEq} }
+
+// Gte は「列 >= 引数」。
+func Gte[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpGte} }
+
+// Lte は「列 <= 引数」。
+func Lte[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpLte} }
+
+// Gt は「列 > 引数」。
+func Gt[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpGt} }
+
+// Lt は「列 < 引数」。
+func Lt[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpLt} }
+
+// In は「列 IN (引数のリスト)」。引数はリスト型（[X!]）にする。空のリストは「一致なし」。
+func In[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpIn} }
+
+// Contains は文字列の部分一致（LIKE '%引数%'。% と _ は文字として扱う）。大文字・小文字の区別は DB の照合順序に従う。
+func Contains[T any, V ~string](c Column[T, V]) FilterCond[T] {
+	return FilterCond[T]{c.n, sqlrepo.OpContains}
+}
+
+// Filter は Connection のフィールドの引数 arg で一覧を絞り込む。引数が省略・null なら条件を付けない。
+//
+//	gqllite.List(carriers, gqllite.Filter("status", gqllite.Eq(carrierStatus)), gqllite.Filter("minBattery", gqllite.Gte(carrierBattery)))
+//	// スキーマ: carriers(first: Int, after: String, status: CarrierStatus, minBattery: Int): CarrierConnection!
+//
+// 起動時に、引数がスキーマにあること、型が列と合うこと、列がそのテーブルのものであることを検証する。
+// 絞り込みは件数（totalCount）にも効く。
+func Filter[T any](arg string, cond FilterCond[T]) ListOption {
+	return func(l *listOpts) { l.filters = append(l.filters, filterDef{arg: arg, col: cond.col, op: cond.op}) }
+}
+
+// SortBy は列挙型の引数 arg で並び順を選ばせる。options のキーは列挙型の値と過不足なく一致させる。
+// 引数が省略・null なら OrderBy の並び順を使う。主キーは自動で末尾に補う（カーソルは並び順ごとに別物になる）。
+func SortBy(arg string, options map[string][]Order) ListOption {
+	return func(l *listOpts) { l.sort = &sortDef{arg: arg, options: options} }
 }
 
 func newListOpts(opts []ListOption) listOpts {
@@ -237,11 +298,13 @@ func MaxFirst(n int) ListOption { return func(l *listOpts) { l.maxFirst = n } }
 func DefaultFirst(n int) ListOption { return func(l *listOpts) { l.defaultFirst = n } }
 
 // sqlOrder は並び順を SQL 用に変換し、主キーを補う。
-func (l listOpts) sqlOrder(t *tableDef) []sqlrepo.Order {
+func (l listOpts) sqlOrder(t *tableDef) []sqlrepo.Order { return sqlOrder(l.order, t) }
+
+func sqlOrder(order []Order, t *tableDef) []sqlrepo.Order {
 	var out []sqlrepo.Order
 	hasPK := false
 	desc := false
-	for _, o := range l.order {
+	for _, o := range order {
 		out = append(out, sqlrepo.Order{Column: o.n.column, Desc: o.desc})
 		if o.n == t.pk || o.n.column == t.pk.column {
 			hasPK = true
@@ -410,6 +473,7 @@ func (r *Registry) validate() error {
 			}
 		case rootList:
 			checkOrder("Query."+f.Name, rf.list, rf.table)
+			r.checkListArgs("Query."+f.Name, f, rf.list, rf.table, visit, add)
 			if shape, err := r.connection(f); err != nil {
 				add("gqllite: Query.%s: %v", f.Name, err)
 			} else {
@@ -492,6 +556,7 @@ func (r *Registry) validate() error {
 					}
 					continue
 				}
+				r.checkListArgs(where, f, rel.list, rel.child, visit, add)
 				shape, err := r.connection(f)
 				if err != nil {
 					add("gqllite: %s: %v", where, err)
@@ -570,6 +635,103 @@ func (r *Registry) checkArgs(where string, f *ast.FieldDefinition, v *node, add 
 	}
 }
 
+// checkListArgs は Connection のフィールドの引数（first・after 以外）と、Filter・SortBy の登録を照合する。
+func (r *Registry) checkListArgs(where string, f *ast.FieldDefinition, l listOpts, t *tableDef, visit func(*node, []string), add func(string, ...any)) {
+	bound := map[string]bool{"first": true, "after": true}
+	checkCol := func(what string, n *node) bool {
+		visit(n, nil)
+		if n.owner != t.goType {
+			add("gqllite: %s: %s column %s does not belong to table %s", where, what, n, t.name)
+			return false
+		}
+		return true
+	}
+	for _, fd := range l.filters {
+		if bound[fd.arg] {
+			add("gqllite: %s: argument %s is bound twice", where, fd.arg)
+		}
+		bound[fd.arg] = true
+		a := f.Arguments.ForName(fd.arg)
+		if a == nil {
+			add("gqllite: %s: Filter(%q) is not an argument of this field", where, fd.arg)
+			continue
+		}
+		if !checkCol("Filter", fd.col) {
+			continue
+		}
+		col := fd.col.out
+		if col.Kind() == reflect.Pointer {
+			col = col.Elem()
+		}
+		at := a.Type
+		switch fd.op {
+		case sqlrepo.OpIn:
+			if at.Elem == nil || !at.Elem.NonNull {
+				add("gqllite: %s: In(%s) needs a list argument of non-null values ([X!]), got %s", where, fd.col, at)
+				continue
+			}
+			at = at.Elem
+		case sqlrepo.OpContains:
+			if at.Name() != "String" || at.Elem != nil {
+				add("gqllite: %s: Contains needs a String argument, got %s", where, at)
+				continue
+			}
+		default:
+			if at.Elem != nil {
+				add("gqllite: %s: argument %s must not be a list (use In)", where, fd.arg)
+				continue
+			}
+		}
+		if err := r.inputCompatible(&ast.Type{NamedType: at.Name(), NonNull: true}, col); err != nil {
+			add("gqllite: %s: Filter(%q) on %s: %v", where, fd.arg, fd.col, err)
+		}
+	}
+	if s := l.sort; s != nil {
+		if bound[s.arg] {
+			add("gqllite: %s: argument %s is bound twice", where, s.arg)
+		}
+		bound[s.arg] = true
+		a := f.Arguments.ForName(s.arg)
+		var def *ast.Definition
+		if a != nil {
+			def = r.schema.Types[a.Type.Name()]
+		}
+		switch {
+		case a == nil:
+			add("gqllite: %s: SortBy(%q) is not an argument of this field", where, s.arg)
+		case a.Type.Elem != nil || def == nil || def.Kind != ast.Enum:
+			add("gqllite: %s: SortBy(%q) needs an enum argument, got %s", where, s.arg, a.Type)
+		default:
+			for _, ev := range def.EnumValues {
+				if _, ok := s.options[ev.Name]; !ok {
+					add("gqllite: %s: SortBy(%q) has no order for %s.%s", where, s.arg, def.Name, ev.Name)
+				}
+			}
+			keys := make([]string, 0, len(s.options))
+			for k := range s.options {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if def.EnumValues.ForName(k) == nil {
+					add("gqllite: %s: SortBy(%q): %s is not a value of %s", where, s.arg, k, def.Name)
+				}
+				if len(s.options[k]) == 0 {
+					add("gqllite: %s: SortBy(%q): %s has no columns", where, s.arg, k)
+				}
+				for _, o := range s.options[k] {
+					checkCol("SortBy", o.n)
+				}
+			}
+		}
+	}
+	for _, a := range f.Arguments {
+		if !bound[a.Name] {
+			add("gqllite: %s: argument %s is not bound (use gqllite.Filter or gqllite.SortBy)", where, a.Name)
+		}
+	}
+}
+
 // inputCompatible は引数の GraphQL の型と、Arg の Go の型 rt の対応を検証する。
 func (r *Registry) inputCompatible(t *ast.Type, rt reflect.Type) error {
 	if t.Elem != nil {
@@ -621,9 +783,6 @@ func (r *Registry) connection(f *ast.FieldDefinition) (connShape, error) {
 	}
 	if a := f.Arguments.ForName("after"); a == nil || a.Type.Name() != "String" {
 		return shape, fmt.Errorf("a Connection field needs an `after: String` argument")
-	}
-	if len(f.Arguments) != 2 {
-		return shape, fmt.Errorf("a Connection field takes only first and after")
 	}
 	conn := s.Types[f.Type.Name()]
 	if conn == nil || conn.Kind != ast.Object {

@@ -354,3 +354,54 @@ func TestConfigDebugGuard(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestFilterValidation(t *testing.T) {
+	sdl := `
+type Query {
+  items(first: Int, after: String, name: Int, names: [String], q: String, price: Int, orderBy: ItemOrder, sortBy: String, unknown: Int): ItemConnection!
+}
+enum ItemOrder { NAME PRICE }
+type Item { id: ID! }
+type ItemConnection { nodes: [Item!]! pageInfo: PageInfo! }
+type PageInfo { hasNextPage: Boolean! endCursor: String }
+`
+	type other struct {
+		ID int64 `db:"id"`
+	}
+	r, err := gqllite.NewRegistry(sdl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := gqllite.NewTable(r, "items", itemID, itemTenant)
+	gqllite.Bind(r, "Item", items).Field("id", itemID)
+	r.Query().Field("items", gqllite.List(items,
+		gqllite.Filter("name", gqllite.Eq(itemName)),                                              // Int の引数に string の列
+		gqllite.Filter("names", gqllite.In(itemName)),                                             // [String]（要素が Nullable）
+		gqllite.Filter("q", gqllite.Contains(itemName)),                                           // OK
+		gqllite.Filter("price", gqllite.Gte(gqllite.Col(func(o *other) *int64 { return &o.ID }))), // 別のテーブルの列
+		gqllite.Filter("missing", gqllite.Eq(itemPrice)),                                          // スキーマに無い引数
+		gqllite.SortBy("orderBy", map[string][]gqllite.Order{"NAME": {itemName.Asc()}}),           // PRICE が無い
+		gqllite.SortBy("sortBy", nil),                                                             // 後勝ち。String は列挙型ではない
+	))
+	_, err = gqllite.New(r, sqlrepo.NewMemory(nil), gqllite.DefaultConfig(), quiet())
+	if err == nil {
+		t.Fatal("expected validation errors")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		`Filter("name") on item.Name: Go type string cannot receive Int`,
+		"In(item.Name) needs a list argument of non-null values",
+		"Filter column other.ID does not belong to table items",
+		`Filter("missing") is not an argument of this field`,
+		`SortBy("sortBy") needs an enum argument`,
+		"argument orderBy is not bound",
+		"argument unknown is not bound",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("missing %q in:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, `"q"`) {
+		t.Errorf("Contains on a string column must be accepted:\n%s", msg)
+	}
+}

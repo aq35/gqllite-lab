@@ -901,3 +901,56 @@ func TestPruneChildrenOfNulledRows(t *testing.T) {
 		t.Errorf("response: %s", b2)
 	}
 }
+
+func TestFiltersAndSort(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		list := func(args string) []any {
+			t.Helper()
+			r := do(t, e, t1, `{ carriers(`+args+`) { totalCount nodes { name } } }`)
+			noErrors(t, r)
+			return names(r.At("carriers", "nodes"), "name")
+		}
+		eq(t, "default order", list("first: 10"), []any{"Charlie", "Bravo", "Alpha"})
+		eq(t, "status", list("status: ACTIVE"), []any{"Charlie", "Alpha"})
+		eq(t, "statusIn", list("statusIn: [MAINTENANCE, RETIRED]"), []any{"Bravo"})
+		eq(t, "empty statusIn", list("statusIn: []"), []any(nil))
+		eq(t, "minBattery", list("minBattery: 80, orderBy: BATTERY_DESC"), []any{"Bravo", "Alpha"})
+		eq(t, "nameContains (wildcards are literal)", list(`nameContains: "%"`), []any(nil))
+		eq(t, "nameContains", list(`nameContains: "ar"`), []any{"Charlie"})
+		eq(t, "orderBy NAME", list("orderBy: NAME"), []any{"Alpha", "Bravo", "Charlie"})
+		eq(t, "null filter is ignored", list("status: null, orderBy: OLDEST"), []any{"Alpha", "Bravo", "Charlie"})
+
+		// totalCount も絞り込みに従う。別の条件は別の取得になる
+		r := do(t, e, t1, `{
+			a: carriers(status: ACTIVE) { totalCount }
+			b: carriers(minBattery: 50) { totalCount }
+		}`)
+		noErrors(t, r)
+		eq(t, "a.totalCount", r.At("a", "totalCount"), 2)
+		eq(t, "b.totalCount", r.At("b", "totalCount"), 2)
+
+		// 変数から渡した値も列の型に変換する
+		res := gqltest.Do(t, e.eng, t1, `query($s: [CarrierStatus!], $min: Int) { carriers(statusIn: $s, minBattery: $min) { nodes { name } } }`,
+			map[string]any{"s": []any{"ACTIVE"}, "min": json.Number("30")})
+		eq(t, "vars", names(res.At("carriers", "nodes"), "name"), []any{"Alpha"})
+
+		// HasMany の Connection にも絞り込み（件数も）
+		r = do(t, e, t1, `{ carrier(id: "1") { drones(minBattery: 50) { totalCount nodes { name } } } }`)
+		noErrors(t, r)
+		eq(t, "drones", names(r.At("carrier", "drones", "nodes"), "name"), []any{"A-1", "A-2"})
+		eq(t, "drones.totalCount", r.At("carrier", "drones", "totalCount"), 2)
+
+		// ページングは並び順ごと。並び順が違うカーソルは拒否する
+		r = do(t, e, t1, `{ carriers(first: 1, orderBy: NAME) { nodes { name } pageInfo { endCursor } } }`)
+		cur, _ := r.At("carriers", "pageInfo", "endCursor").(string)
+		eq(t, "page 2", list(`first: 1, orderBy: NAME, after: "`+cur+`"`), []any{"Bravo"})
+		r = do(t, e, t1, `{ carriers(first: 1, after: "`+cur+`") { nodes { name } } }`)
+		if got := codes(r); len(got) != 1 || !strings.HasPrefix(got[0], "BAD_USER_INPUT") {
+			t.Errorf("cursor of another order: %v", got)
+		}
+		// テナントの条件は絞り込みと独立
+		r = do(t, e, t2, `{ carriers(nameContains: "a") { nodes { name } } }`)
+		eq(t, "t2", names(r.At("carriers", "nodes"), "name"), []any(nil))
+	})
+}
