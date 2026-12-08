@@ -136,6 +136,11 @@ func New(reg *Registry, store sqlrepo.Store, cfg Config, logger *slog.Logger) (*
 	if logger == nil {
 		logger = slog.Default()
 	}
+	for _, b := range reg.batches {
+		if b.each {
+			logger.Warn("gqllite: LoadEach is called once per key (outside the N+1 guarantee)", "loader", b.name)
+		}
+	}
 	for _, t := range reg.tables {
 		if t.unscoped != "" {
 			logger.Warn("gqllite: unscoped table (no tenant predicate)", "table", t.name, "reason", t.unscoped)

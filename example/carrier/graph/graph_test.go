@@ -18,6 +18,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/eta"
 	"github.com/aq35/gqllite-lab/example/carrier/fixture"
 	"github.com/aq35/gqllite-lab/example/carrier/graph"
+	"github.com/aq35/gqllite-lab/example/carrier/licensing"
 	"github.com/aq35/gqllite-lab/gqllite"
 	"github.com/aq35/gqllite-lab/gqllite/gqltest"
 	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
@@ -31,6 +32,7 @@ type env struct {
 	eng *gqllite.Engine
 	rec *gqltest.Recorder
 	eta *eta.Fake
+	lic *licensing.Fake
 	sql *sqlLog // MySQL のときだけ
 }
 
@@ -123,13 +125,14 @@ func newEnvWith(t *testing.T, b backend, cfg gqllite.Config, fake *eta.Fake) *en
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph.Register(r, fake)
+	lic := fixture.Licensing()
+	graph.Register(r, graph.Services{ETA: fake, Licensing: lic})
 	store, log := b.store(t)
 	eng, err := gqllite.New(r, store, cfg, quietLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{eng: eng, rec: gqltest.Record(eng), eta: fake, sql: log}
+	e := &env{eng: eng, rec: gqltest.Record(eng), eta: fake, lic: lic, sql: log}
 	if log != nil {
 		t.Cleanup(func() { e.checkTenantPredicate(t) })
 	}
@@ -688,6 +691,23 @@ func TestArguments(t *testing.T) {
 		}
 		if n := e.rec.FetchCount("", ""); n != 1 {
 			t.Errorf("fetches = %d", n)
+		}
+	})
+}
+
+func TestLoadEach(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		r := do(t, e, t1, `{ carriers { nodes { pilots { name license licenseStatus } } } }`)
+		noErrors(t, r)
+		eq(t, "Alpha pilots", names(r.At("carriers", "nodes", 2, "pilots"), "licenseStatus"), []any{"VALID", nil})
+		eq(t, "Bravo pilots", names(r.At("carriers", "nodes", 1, "pilots"), "licenseStatus"), []any{"SUSPENDED"})
+		// 重複除去したキー（"L-001"・""・"L-201"）の数だけ呼ぶ。空キーは関数内で即「結果なし」
+		if n := e.rec.BatchCount("licensing.Status"); n != 3 {
+			t.Errorf("loader calls = %d, want 3", n)
+		}
+		if e.lic.Calls != 2 {
+			t.Errorf("service calls = %d, want 2", e.lic.Calls)
 		}
 	})
 }

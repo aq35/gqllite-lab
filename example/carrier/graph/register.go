@@ -7,6 +7,7 @@ import (
 
 	"github.com/aq35/gqllite-lab/example/carrier/domain"
 	"github.com/aq35/gqllite-lab/example/carrier/eta"
+	"github.com/aq35/gqllite-lab/example/carrier/licensing"
 	"github.com/aq35/gqllite-lab/gqllite"
 )
 
@@ -54,8 +55,15 @@ func ETABatch(c eta.Client) func(context.Context, gqllite.BatchRequest[eta.Query
 	}
 }
 
+// Services は登録に使う外部サービス。
+type Services struct {
+	ETA       eta.Client
+	Licensing licensing.Client
+}
+
 // Register は Carrier サンプルの解決方法を登録する。
-func Register(r *gqllite.Registry, etaClient eta.Client) {
+func Register(r *gqllite.Registry, svc Services) {
+	etaClient := svc.ETA
 	carriers := gqllite.NewTable(r, "carriers", carrierID, carrierTenant)
 	drones := gqllite.NewTable(r, "drones", droneID, droneTenant)
 	pilots := gqllite.NewTable(r, "pilots", pilotID, pilotTenant)
@@ -113,6 +121,20 @@ func Register(r *gqllite.Registry, etaClient eta.Client) {
 	p.Field("id", pilotID)
 	p.Field("name", pilotName)
 	p.Field("license", pilotLicense)
+	// 一括照会の API が無いので LoadEach（免許番号ごとに 1 回。N+1 防止の保証範囲外であることを承知で使う）
+	licenseNo := gqllite.Derive1(pilotLicense, func(l *string) string {
+		if l == nil {
+			return ""
+		}
+		return *l
+	})
+	p.Field("licenseStatus", gqllite.LoadEach("licensing.Status", licenseNo,
+		func(ctx context.Context, req gqllite.LoadRequest[string]) (string, bool, error) {
+			if req.Key == "" {
+				return "", false, nil
+			}
+			return svc.Licensing.Status(ctx, req.Scope.ID(), req.Key)
+		}))
 
 	q := r.Query()
 	q.Field("carrier", gqllite.Lookup(carriers, carrierID, "id"))

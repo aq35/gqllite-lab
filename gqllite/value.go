@@ -484,6 +484,7 @@ type batchDef struct {
 	name    string
 	timeout time.Duration
 	maxKeys int
+	each    bool // LoadEach（キー 1 件ずつ呼ぶ。N+1 防止の保証範囲外）
 	call    func(ctx context.Context, s scope.Tenant, p *Principal, keys []any) (map[any]any, map[any]error, error)
 	wrap    func(v any, ok bool) any
 }
@@ -525,6 +526,41 @@ func Batch[T any, K comparable, V any](
 	n.inputs = []*node{key.valueNode()}
 	n.batch = b
 	return valueImpl[T, Maybe[V]]{n}
+}
+
+// LoadRequest は LoadEach の関数に渡される要求（キー 1 件）。
+type LoadRequest[K comparable] struct {
+	Key       K
+	Scope     scope.Tenant // 行スコープ。必ず検索条件に使うこと
+	Principal *Principal
+}
+
+// LoadEach はキー 1 件ずつ取得する値を作る。一括取得の API が無い外部サービス向け。
+//
+// **N+1 防止の保証範囲外**：呼び出し回数は行（の重複除去したキー）の数だけ増える。
+// 同時実行数は Config.DBConcurrency で制限する。起動時に警告を出し、Explain にも印を付ける。
+// 一括取得できるなら Batch を使うこと。found が false なら「結果なし」（Maybe{OK: false}）。
+func LoadEach[T any, K comparable, V any](
+	name string, key Value[T, K],
+	fn func(ctx context.Context, req LoadRequest[K]) (v V, found bool, err error),
+	opts ...BatchOption,
+) Value[T, Maybe[V]] {
+	v := Batch(name, key, func(ctx context.Context, req BatchRequest[K]) (BatchResult[K, V], error) {
+		res := BatchResult[K, V]{Values: map[K]V{}, Errors: map[K]error{}}
+		for _, k := range req.Keys { // MaxKeys(1) なので 1 件
+			val, found, err := fn(ctx, LoadRequest[K]{Key: k, Scope: req.Scope, Principal: req.Principal})
+			switch {
+			case err != nil:
+				res.Errors[k] = err
+			case found:
+				res.Values[k] = val
+			}
+		}
+		return res, nil
+	}, opts...)
+	b := v.valueNode().batch
+	b.each, b.maxKeys = true, 1
+	return v
 }
 
 // Must は結果が無ければ NOT_FOUND エラーにする。Batch の結果を Non-Null のフィールドや計算の入力に使うときに包む。

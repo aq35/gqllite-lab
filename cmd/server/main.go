@@ -63,7 +63,7 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	// サンプルなので ETA サービスは偽物を使う
-	graph.Register(reg, fixture.ETA())
+	graph.Register(reg, fixture.Services())
 	repo := sqlrepo.NewRepo(db, 500)
 	eng, err := gqllite.New(reg, repo, cfg, logger)
 	if err != nil {

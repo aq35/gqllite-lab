@@ -24,7 +24,8 @@ type Registry struct {
 	rootSeq []string
 	scalars map[string]func(any) (any, error)
 	errs    []error
-	columns []*node // validate で集めた、使われているすべての列
+	columns []*node     // validate で集めた、使われているすべての列
+	batches []*batchDef // validate で集めた、使われているすべての Batch / LoadEach
 }
 
 // NewRegistry は公開スキーマ（SDL）を読み込む。スキーマには gqllite 独自のディレクティブを書かない。
@@ -64,10 +65,10 @@ func (r *Registry) errorf(format string, args ...any) {
 // ---- テーブル ----
 
 type tableDef struct {
-	name   string
-	goType reflect.Type
-	pk     *node
-	scope  *node
+	name     string
+	goType   reflect.Type
+	pk       *node
+	scope    *node
 	repo     *sqlrepo.Table
 	object   *objectDef
 	unscoped string // 共有テーブルにした理由（NewUnscopedTable）
@@ -355,6 +356,9 @@ func (r *Registry) validate() error {
 		}
 		if n.kind == nColumn {
 			r.columns = append(r.columns, n)
+		}
+		if n.kind == nBatch {
+			r.batches = append(r.batches, n.batch)
 		}
 		n.depth = d
 		state[n] = 2

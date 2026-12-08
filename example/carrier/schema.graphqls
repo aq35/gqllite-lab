@@ -69,6 +69,8 @@ type Pilot {
   id: ID!
   name: String!
   license: String
+  "免許の状態（照会サービスに 1 件ずつ問い合わせる）。免許が無い・照会できない場合は null"
+  licenseStatus: String
 }
 
 type CarrierConnection {

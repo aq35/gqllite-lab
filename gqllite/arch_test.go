@@ -11,10 +11,11 @@ import (
 func TestArchitectureBoundaries(t *testing.T) {
 	forbidden := []string{"github.com/aq35/gqllite-lab/gqllite", "github.com/vektah/gqlparser"}
 	pkgs := map[string][]string{
-		"github.com/aq35/gqllite-lab/example/carrier/domain": nil,
-		"github.com/aq35/gqllite-lab/example/carrier/eta":    nil,
-		"github.com/aq35/gqllite-lab/gqllite/scope":          nil,
-		"github.com/aq35/gqllite-lab/gqllite/sqlrepo":        {"github.com/aq35/gqllite-lab/gqllite/scope"},
+		"github.com/aq35/gqllite-lab/example/carrier/domain":    nil,
+		"github.com/aq35/gqllite-lab/example/carrier/eta":       nil,
+		"github.com/aq35/gqllite-lab/example/carrier/licensing": nil,
+		"github.com/aq35/gqllite-lab/gqllite/scope":             nil,
+		"github.com/aq35/gqllite-lab/gqllite/sqlrepo":           {"github.com/aq35/gqllite-lab/gqllite/scope"},
 	}
 	for pkg, allowed := range pkgs {
 		out, err := exec.Command("go", "list", "-deps", pkg).CombinedOutput()

@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/aq35/gqllite-lab/example/carrier/eta"
+	"github.com/aq35/gqllite-lab/example/carrier/graph"
+	"github.com/aq35/gqllite-lab/example/carrier/licensing"
 )
 
 func ts(s string) time.Time {
@@ -60,6 +62,19 @@ func Rows() map[string][]map[string]any {
 
 // ETABase は偽の ETA サービスの基準時刻。
 var ETABase = time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+
+// Licensing は免許照会サービスの偽物を返す。
+func Licensing() *licensing.Fake {
+	return &licensing.Fake{Statuses: map[string]map[string]string{
+		"t1": {"L-001": "VALID", "L-201": "SUSPENDED"},
+		"t2": {"L-401": "VALID"},
+	}}
+}
+
+// Services はサンプルの外部サービス（すべて偽物）を返す。
+func Services() graph.Services {
+	return graph.Services{ETA: ETA(), Licensing: Licensing()}
+}
 
 // ETA はテナントごとのキャリアを知っている偽の ETA サービスを返す。
 func ETA() *eta.Fake {
