@@ -2,6 +2,7 @@ package graph_test
 
 import (
 	"context"
+	"flag"
 	"io"
 	"log/slog"
 	"os"
@@ -710,4 +711,37 @@ func TestLoadEach(t *testing.T) {
 			t.Errorf("service calls = %d, want 2", e.lic.Calls)
 		}
 	})
+}
+
+var update = flag.Bool("update", false, "testdata のゴールデンファイルを更新する")
+
+// TestExplainGolden は登録内容の一覧をゴールデンファイルと比べる。
+// 登録を変えたらレビューで差分が見えるように、`go test ./example/carrier/graph -run Explain -update` で更新してコミットする。
+func TestExplainGolden(t *testing.T) {
+	got := newEnv(t, memoryBackend()).eng.Explain().Text()
+	const file = "testdata/explain.golden"
+	if *update {
+		if err := os.WriteFile(file, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		t.Errorf("explain output changed; rerun with -update and review the diff\n%s", got)
+	}
+}
+
+// TestSensitiveColumnsOnlyReachAdmins は機微な列が ADMIN 限定のフィールドにしか流れないことを確かめる（§10.4）。
+func TestSensitiveColumnsOnlyReachAdmins(t *testing.T) {
+	flows := newEnv(t, memoryBackend()).eng.Explain().ColumnFlows()
+	for _, col := range []string{"carriers.internal_secret_code"} {
+		for _, f := range flows[col] {
+			if !strings.HasSuffix(f, "[ADMIN]") {
+				t.Errorf("%s flows into %s, which is not restricted to ADMIN", col, f)
+			}
+		}
+	}
 }

@@ -9,7 +9,9 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,6 +28,17 @@ import (
 )
 
 func main() {
+	explain := flag.Bool("explain", false, "登録内容（列・Batch・LoadEach がどの公開フィールドに流れるか）を表示して終了する")
+	flag.Parse()
+	if *explain {
+		eng, err := newEngine(nil, gqllite.DefaultConfig(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Print(eng.Explain().Text())
+		return
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := run(logger); err != nil {
 		logger.Error("server stopped", "err", err)
@@ -58,14 +71,8 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("mysql: %w", err)
 	}
 
-	reg, err := gqllite.NewRegistry(carrier.SchemaSDL)
-	if err != nil {
-		return err
-	}
-	// サンプルなので ETA サービスは偽物を使う
-	graph.Register(reg, fixture.Services())
 	repo := sqlrepo.NewRepo(db, 500)
-	eng, err := gqllite.New(reg, repo, cfg, logger)
+	eng, err := newEngine(repo, cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -82,4 +89,17 @@ func run(logger *slog.Logger) error {
 	logger.Info("listening", "addr", addr, "endpoint", cfg.EndpointPath, "playground", cfg.PlaygroundEnabled)
 	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
 	return srv.ListenAndServe()
+}
+
+// newEngine はサンプルのエンジンを作る（外部サービスは偽物）。store が nil なら空のメモリ実装を使う。
+func newEngine(store sqlrepo.Store, cfg gqllite.Config, logger *slog.Logger) (*gqllite.Engine, error) {
+	reg, err := gqllite.NewRegistry(carrier.SchemaSDL)
+	if err != nil {
+		return nil, err
+	}
+	graph.Register(reg, fixture.Services())
+	if store == nil {
+		store = sqlrepo.NewMemory(nil)
+	}
+	return gqllite.New(reg, store, cfg, logger)
 }
