@@ -48,6 +48,9 @@ type objectSet struct {
 	needed    map[*node]bool
 	eval      []*node // 必要な値をトポロジカル順に並べたもの（Batch を含む）
 	maxDepth  int
+	// positions はこの集合の行をオブジェクトとして書くレスポンス上の位置（それぞれの子の respNode）。
+	// すべての位置で null になると確定した行の子は取得しない（設計書 R5）。
+	positions [][]*respNode
 }
 
 func (s *objectSet) addCol(cols ...string) {
@@ -506,6 +509,7 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 			}
 		}
 	}
+	set.positions = append(set.positions, out)
 	return out, nil
 }
 

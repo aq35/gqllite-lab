@@ -339,3 +339,18 @@ func TestDeriveStructValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigDebugGuard(t *testing.T) {
+	c := gqllite.DefaultConfig()
+	c.DebugEnabled = true
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "DebugEnabled") {
+		t.Errorf("debug + masking must be rejected: %v", err)
+	}
+	c.DebugRole = "DEBUGGER"
+	if err := c.Validate(); err != nil {
+		t.Errorf("debug restricted to a role: %v", err)
+	}
+	if err := gqllite.DevelopmentConfig().Validate(); err != nil {
+		t.Error(err)
+	}
+}

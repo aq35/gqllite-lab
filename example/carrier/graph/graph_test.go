@@ -510,14 +510,20 @@ func TestBatchFailures(t *testing.T) {
 		e := newEnvWith(t, memoryBackend(), gqllite.DefaultConfig(), fake)
 		r := do(t, e, t1, q)
 		eq(t, "names", names(r.At("carriers", "nodes"), "name"), []any{"Charlie", "Bravo", "Alpha"})
-		if len(r.Errors) != 3 {
+		// 3 行とも同じ原因なので 1 件にまとめ、影響した path を extensions に入れる（設計書 R4）
+		if len(r.Errors) != 1 {
 			t.Fatalf("errors = %v", codes(r))
 		}
-		for _, er := range r.Errors {
-			if er.Code() != "INTERNAL_SERVER_ERROR" || er.Message != "internal error" {
-				t.Errorf("not masked: %+v", er)
-			}
+		er := r.Errors[0]
+		if er.Code() != "INTERNAL_SERVER_ERROR" || er.Message != "internal error" {
+			t.Errorf("not masked: %+v", er)
 		}
+		eq(t, "affectedCount", er.Extensions["affectedCount"], 3)
+		eq(t, "affectedPaths", er.Extensions["affectedPaths"], []any{
+			[]any{"carriers", "nodes", 0.0, "estimatedArrival"},
+			[]any{"carriers", "nodes", 1.0, "estimatedArrival"},
+			[]any{"carriers", "nodes", 2.0, "estimatedArrival"},
+		})
 	})
 	t.Run("timeout", func(t *testing.T) {
 		fake := fixture.ETA()
@@ -528,8 +534,8 @@ func TestBatchFailures(t *testing.T) {
 		if d := time.Since(start); d > time.Second {
 			t.Errorf("took %v; the batch timeout did not apply", d)
 		}
-		if len(r.Errors) != 3 || r.Errors[0].Code() != "TIMEOUT" {
-			t.Errorf("errors = %v", codes(r))
+		if len(r.Errors) != 1 || r.Errors[0].Code() != "TIMEOUT" || r.Errors[0].Extensions["affectedCount"] != 3.0 {
+			t.Errorf("errors = %s", r.Raw)
 		}
 		eq(t, "names", names(r.At("carriers", "nodes"), "name"), []any{"Charlie", "Bravo", "Alpha"})
 	})
@@ -800,4 +806,98 @@ func TestDebugExtension(t *testing.T) {
 			t.Error("debug leaked with DebugEnabled=false")
 		}
 	})
+}
+
+func TestErrorSummaryOptions(t *testing.T) {
+	q := `{ carriers(first: 10) { nodes { name estimatedArrival } } }`
+	fake := fixture.ETA()
+	fake.Down = true
+
+	// 要約しない設定なら path ごとに 1 件
+	cfg := gqllite.DevelopmentConfig()
+	cfg.SummarizeErrors = false
+	r := do(t, newEnvWith(t, memoryBackend(), cfg, fake), t1, q)
+	if len(r.Errors) != 3 {
+		t.Errorf("errors = %v", codes(r))
+	}
+	// 件数の上限を超えた分は TOO_MANY_ERRORS 1 件にまとめる
+	cfg.MaxErrors = 2
+	r = do(t, newEnvWith(t, memoryBackend(), cfg, fake), t1, q)
+	if got := strings.Join(codes(r), " "); got != "INTERNAL_SERVER_ERROR@carriers.nodes.0.estimatedArrival INTERNAL_SERVER_ERROR@carriers.nodes.1.estimatedArrival TOO_MANY_ERRORS@" {
+		t.Errorf("errors = %s", got)
+	}
+}
+
+func TestPlanCache(t *testing.T) {
+	e := newEnv(t, memoryBackend())
+	q := gqllite.Request{Query: `query($n: Int) { carriers(first: $n) { nodes { name internalSecretCode } } }`, Variables: map[string]any{"n": 2}}
+	ctx := context.Background()
+	first := e.eng.Execute(ctx, t1, q)
+	second := e.eng.Execute(ctx, t1, q)
+	if first.Stats.PlanCached || !second.Stats.PlanCached {
+		t.Errorf("plan cache: first=%v second=%v", first.Stats.PlanCached, second.Stats.PlanCached)
+	}
+	// 計画はロールに依存する（拒否したフィールドの列は取得しない）ので、ロールが違えば別の計画になる
+	adm := e.eng.Execute(ctx, t1Adm, q)
+	if adm.Stats.PlanCached {
+		t.Error("admin reused the plan of a non-admin")
+	}
+	b, _ := json.Marshal(adm)
+	if !strings.Contains(string(b), "SECRET-B") {
+		t.Errorf("admin response: %s", b)
+	}
+	b, _ = json.Marshal(second)
+	if strings.Contains(string(b), "SECRET") || !strings.Contains(string(b), "FORBIDDEN") {
+		t.Errorf("non-admin response: %s", b)
+	}
+	// 変数が違えば別の計画
+	q.Variables = map[string]any{"n": 1}
+	if r := e.eng.Execute(ctx, t1, q); r.Stats.PlanCached {
+		t.Error("different variables reused the plan")
+	}
+	// 別テナントでも同じロールなら計画は共有してよい（テナントは実行時に SQL に入る）
+	if r := e.eng.Execute(ctx, &gqllite.Principal{Subject: "u9", TenantID: "t2"}, gqllite.Request{Query: q.Query, Variables: map[string]any{"n": 2}}); !r.Stats.PlanCached {
+		t.Error("same roles in another tenant did not reuse the plan")
+	} else if b, _ := json.Marshal(r); strings.Contains(string(b), "Alpha") || !strings.Contains(string(b), "Other") {
+		t.Errorf("tenant isolation with a cached plan: %s", b)
+	}
+}
+
+func TestPruneChildrenOfNulledRows(t *testing.T) {
+	rows := fixture.Rows()
+	rows["carriers"][0]["battery_pct"] = nil // Alpha（id 1）の canDispatch が UNEXPECTED_NULL になる
+	b := backend{name: "memory", store: func(*testing.T) (sqlrepo.Store, *sqlLog) { return sqlrepo.NewMemory(rows), nil }}
+	e := newEnvWith(t, b, gqllite.DevelopmentConfig(), fixture.ETA())
+
+	// carrier は Nullable：Alpha は null になるので、Alpha のドローンは取得しない
+	res := e.eng.Execute(context.Background(), t1, gqllite.Request{Query: `{
+		a: carrier(id: "1") { canDispatch drones(first: 5) { nodes { name } } }
+		b: carrier(id: "2") { canDispatch drones(first: 5) { nodes { name } } }
+	}`})
+	if res.Stats.PrunedRows != 1 {
+		t.Errorf("pruned = %d, want 1", res.Stats.PrunedRows)
+	}
+	for _, ev := range e.rec.Fetches() {
+		if ev.Table == "drones" && slices.ContainsFunc(ev.Keys, func(k any) bool { return k == int64(1) }) {
+			t.Errorf("fetched drones of a nulled carrier: %+v", ev)
+		}
+	}
+	b2, _ := json.Marshal(res)
+	if !strings.Contains(string(b2), `"a":null`) || !strings.Contains(string(b2), `"B-1"`) {
+		t.Errorf("response: %s", b2)
+	}
+
+	// 同じ行が別の位置では null にならないなら取得する
+	e.rec.Reset()
+	res = e.eng.Execute(context.Background(), t1, gqllite.Request{Query: `{
+		a: carrier(id: "1") { canDispatch drones(first: 5) { nodes { name } } }
+		c: carrier(id: "1") { name drones(first: 5) { nodes { name } } }
+	}`})
+	if res.Stats.PrunedRows != 0 {
+		t.Errorf("pruned = %d, want 0", res.Stats.PrunedRows)
+	}
+	b2, _ = json.Marshal(res)
+	if !strings.Contains(string(b2), `"A-1"`) {
+		t.Errorf("response: %s", b2)
+	}
 }

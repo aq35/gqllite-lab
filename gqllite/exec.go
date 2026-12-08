@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +51,8 @@ type Stats struct {
 	Fetches    int // Store の呼び出し回数（Fetch・CountBy・Count）
 	BatchCalls int // Batch 関数の呼び出し回数
 	CacheHit   bool
+	PlanCached bool // 計画をキャッシュから再利用した
+	PrunedRows int  // Non-Null の失敗で null になると確定したため、子を取得しなかった行の数
 }
 
 // MarshalJSON は仕様どおりの形（data → errors の順）で書き出す。
@@ -135,7 +139,8 @@ type Engine struct {
 	store sqlrepo.Store
 	cfg   Config
 	log   *slog.Logger
-	cache *docCache
+	cache *lru[docEntry]
+	plans *lru[*queryPlan]
 	hooks Hooks
 }
 
@@ -163,7 +168,10 @@ func New(reg *Registry, store sqlrepo.Store, cfg Config, logger *slog.Logger) (*
 			logger.Warn("gqllite: unscoped table (no tenant predicate)", "table", t.name, "reason", t.unscoped)
 		}
 	}
-	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newDocCache(cfg.ASTCacheSize)}, nil
+	if cfg.DebugEnabled {
+		logger.Warn("gqllite: debug output is enabled (SQL and internal errors are returned to permitted requests)", "debug_role", cfg.DebugRole)
+	}
+	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newLRU[docEntry](cfg.ASTCacheSize), plans: newLRU[*queryPlan](cfg.PlanCacheSize)}, nil
 }
 
 // SetHooks は観測用フックを設定する。リクエストを処理し始める前に呼ぶこと。
@@ -191,7 +199,7 @@ type ExecOptions struct {
 func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Request, opts ExecOptions) *Response {
 	resp := &Response{}
 	var dbg *debugCollector
-	if opts.Debug && e.cfg.DebugEnabled {
+	if opts.Debug && e.cfg.DebugEnabled && (e.cfg.DebugRole == "" || principal.HasRole(e.cfg.DebugRole)) {
 		dbg = newDebugCollector()
 		resp.Debug = dbg.out
 		ctx = sqlrepo.WithTrace(ctx, dbg.sql)
@@ -222,12 +230,21 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 	}
 
 	// 4. 計画（深さ・エイリアス・ページサイズ・フィールド認可をここで確定。I/O はまだしない）
-	plan, perr := buildPlan(e.reg, e.cfg, op, vars, principal)
-	dbg.mark("plan")
-	if perr != nil {
-		resp.Errors = []*Error{perr}
-		return resp
+	// 計画は変数と主体（ロール）に依存するので、それらをキーにしてキャッシュする。計画は実行中に変更しない
+	pkey := planKey(req.Query, op.Name, vars, principal)
+	plan, cached := e.plans.get(pkey)
+	if !cached {
+		var perr *Error
+		plan, perr = buildPlan(e.reg, e.cfg, op, vars, principal)
+		if perr != nil {
+			dbg.mark("plan")
+			resp.Errors = []*Error{perr}
+			return resp
+		}
+		e.plans.put(pkey, plan)
 	}
+	resp.Stats.PlanCached = cached
+	dbg.mark("plan")
 	dbg.plan(plan)
 	resp.Stats.Depth, resp.Stats.Aliases, resp.Stats.Levels = plan.depth, plan.aliases, len(plan.levels)
 
@@ -244,8 +261,9 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 	dbg.mark("execute")
 
 	// 6. 組み立て（Null 伝播を含む）
-	a := &assembler{st: st, mask: e.cfg.MaskInternalErrors}
+	a := &assembler{st: st, mask: e.cfg.MaskInternalErrors, cfg: e.cfg}
 	data, ok := a.root(plan.root)
+	a.finish()
 	dbg.mark("assemble")
 	resp.HasData = true
 	if ok {
@@ -253,6 +271,7 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 	}
 	resp.Errors = a.errs
 	resp.Stats.Fetches, resp.Stats.BatchCalls = int(st.fetches.Load()), int(st.batchCalls.Load())
+	resp.Stats.PrunedRows = st.pruned
 	return resp
 }
 
@@ -284,6 +303,7 @@ type result struct {
 type rowData struct {
 	raw  map[string]any
 	vals map[*node]result
+	dead bool // すべての位置で null になると確定した（子は取得しない）
 }
 
 // setState は objectSet 1 つ分の取得結果。
@@ -317,6 +337,7 @@ type execState struct {
 	batchCalls atomic.Int64
 	level      int // 実行中の階層（1 始まり。階層の切り替えは逐次なので並行に読んでよい）
 	dbg        *debugCollector
+	pruned     int
 }
 
 func (st *execState) run() {
@@ -325,8 +346,62 @@ func (st *execState) run() {
 		start := time.Now()
 		st.fetchLevel(level)
 		st.evalLevel(level)
-		st.dbg.levelDone(st.level, time.Since(start))
+		pruned := 0
+		if i+1 < len(st.plan.levels) {
+			pruned = st.prune(level)
+		}
+		st.dbg.levelDone(st.level, time.Since(start), pruned)
 	}
+}
+
+// prune は、Non-Null のフィールドが失敗して、レスポンス上のすべての位置で null になると確定した行に印を付ける。
+// 印の付いた行のキーは次の階層の取得に使わない（どうせ捨てる子を取らない。設計書 R5）。
+func (st *execState) prune(level []*objectSet) int {
+	n := 0
+	for _, s := range level {
+		state := st.states[s]
+		if state.err != nil || len(s.positions) == 0 {
+			continue
+		}
+		for _, r := range state.rows {
+			dead := true
+			for _, pos := range s.positions {
+				if !nullsObject(pos, r) {
+					dead = false
+					break
+				}
+			}
+			if dead {
+				r.dead = true
+				n++
+			}
+		}
+	}
+	st.pruned += n
+	return n
+}
+
+// nullsObject は、行 r をこの選択（pos）で書くと Non-Null のフィールドが失敗してオブジェクトが null になるか。
+// 子の取得結果がまだ無いので、この階層で確定している値（列・計算・Batch・親のキー）の失敗だけを見る。
+func nullsObject(pos []*respNode, r *rowData) bool {
+	for _, n := range pos {
+		if !nonNull(n.typ) {
+			continue
+		}
+		var v *node
+		switch n.kind {
+		case respValue:
+			v = n.value
+		case respBelongsTo, respList, respConnection:
+			v = n.rel.parentKey
+		default:
+			continue
+		}
+		if res, ok := r.vals[v]; ok && res.err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // parallel は fns を Config.DBConcurrency 個ずつ並列に実行する。
@@ -478,6 +553,9 @@ func parentKeys(ps *setState, n *node) []any {
 	var keys []any
 	seen := map[string]bool{}
 	for _, r := range ps.rows {
+		if r.dead {
+			continue
+		}
 		res := r.vals[n]
 		if res.err != nil {
 			continue
@@ -852,59 +930,73 @@ func (st *execState) callBatch(g *batchGroup, keys []any) {
 	}
 }
 
-// ==== AST キャッシュ（LRU）====
+// ==== キャッシュ（LRU）====
 
 type docEntry struct {
 	doc  *ast.QueryDocument
 	errs []*Error
 }
 
-type docCache struct {
+// lru は文字列キーの LRU キャッシュ。size が 0 以下なら何も保持しない。
+type lru[V any] struct {
 	mu    sync.Mutex
 	size  int
 	ll    *list.List
 	items map[string]*list.Element
 }
 
-type cacheItem struct {
+type lruItem[V any] struct {
 	key string
-	val docEntry
+	val V
 }
 
-func newDocCache(size int) *docCache {
-	return &docCache{size: size, ll: list.New(), items: map[string]*list.Element{}}
+func newLRU[V any](size int) *lru[V] {
+	return &lru[V]{size: size, ll: list.New(), items: map[string]*list.Element{}}
 }
 
-func (c *docCache) get(k string) (docEntry, bool) {
+func (c *lru[V]) get(k string) (V, bool) {
+	var zero V
 	if c.size <= 0 {
-		return docEntry{}, false
+		return zero, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.items[k]; ok {
 		c.ll.MoveToFront(el)
-		return el.Value.(*cacheItem).val, true
+		return el.Value.(*lruItem[V]).val, true
 	}
-	return docEntry{}, false
+	return zero, false
 }
 
-func (c *docCache) put(k string, v docEntry) {
+func (c *lru[V]) put(k string, v V) {
 	if c.size <= 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.items[k]; ok {
-		el.Value.(*cacheItem).val = v
+		el.Value.(*lruItem[V]).val = v
 		c.ll.MoveToFront(el)
 		return
 	}
-	c.items[k] = c.ll.PushFront(&cacheItem{key: k, val: v})
+	c.items[k] = c.ll.PushFront(&lruItem[V]{key: k, val: v})
 	for c.ll.Len() > c.size {
 		old := c.ll.Back()
 		c.ll.Remove(old)
-		delete(c.items, old.Value.(*cacheItem).key)
+		delete(c.items, old.Value.(*lruItem[V]).key)
 	}
+}
+
+// planKey は計画のキャッシュのキー。計画が依存するもの（クエリ・operation・変数・主体の有無とロール）をすべて含める。
+func planKey(query, op string, vars map[string]any, p *Principal) string {
+	vb, _ := json.Marshal(vars) // マップのキーは整列される
+	auth := "anon"
+	if p != nil {
+		roles := append([]string(nil), p.Roles...)
+		sort.Strings(roles)
+		auth = fmt.Sprintf("sub=%t|roles=%s", p.Subject != "", strings.Join(roles, ","))
+	}
+	return strings.Join([]string{query, op, string(vb), auth}, "\x00")
 }
 
 func parseErrors(err error) []*Error {

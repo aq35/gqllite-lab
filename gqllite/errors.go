@@ -23,6 +23,7 @@ const (
 	CodeForbidden            = "FORBIDDEN"
 	CodeNotFound             = "NOT_FOUND"
 	CodeTimeout              = "TIMEOUT"
+	CodeTooManyErrors        = "TOO_MANY_ERRORS"
 	CodeInternal             = "INTERNAL_SERVER_ERROR"
 
 	// 内部扱いのコード（本番ではマスクして INTERNAL_SERVER_ERROR になる）
@@ -82,6 +83,13 @@ func toPublic(err error, mask bool) *Error {
 	var ge *Error
 	if errors.As(err, &ge) {
 		cp := *ge
+		// 拡張は要約（affectedPaths）で書き換えるので、元のエラー（計画のキャッシュで共有される）と分ける
+		if ge.Extensions != nil {
+			cp.Extensions = make(map[string]any, len(ge.Extensions)+2)
+			for k, v := range ge.Extensions {
+				cp.Extensions[k] = v
+			}
+		}
 		return &cp
 	}
 	if errors.Is(err, scope.ErrNoScope) {

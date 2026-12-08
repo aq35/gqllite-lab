@@ -61,9 +61,54 @@ func (o *ordered) MarshalJSON() ([]byte, error) {
 }
 
 type assembler struct {
-	st   *execState
-	mask bool
-	errs []*Error
+	st      *execState
+	mask    bool
+	errs    []*Error
+	cfg     Config
+	groups  map[string]*errGroup // 要約: コード・メッセージ・位置 → まとめたエラー
+	dropped int                  // MaxErrors を超えて省いた件数
+}
+
+type errGroup struct {
+	err   *Error
+	count int
+	paths [][]any
+}
+
+// record はエラーを 1 件記録する。同じエラーが別の path で起きたら 1 件にまとめる（設計書 R4）。
+func (a *assembler) record(e *Error) {
+	if a.cfg.SummarizeErrors {
+		key := e.Code() + "\x00" + e.Message + "\x00" + fmt.Sprint(e.Locations)
+		if g := a.groups[key]; g != nil {
+			g.count++
+			if len(g.paths) < a.cfg.MaxAffectedPaths {
+				g.paths = append(g.paths, e.Path)
+			}
+			return
+		}
+		if a.groups == nil {
+			a.groups = map[string]*errGroup{}
+		}
+		a.groups[key] = &errGroup{err: e, count: 1, paths: [][]any{e.Path}}
+	}
+	if a.cfg.MaxErrors > 0 && len(a.errs) >= a.cfg.MaxErrors {
+		a.dropped++
+		return
+	}
+	a.errs = append(a.errs, e)
+}
+
+// finish は要約した件数と path を extensions に書き、省いた件数を 1 件のエラーにする。
+func (a *assembler) finish() {
+	for _, g := range a.groups {
+		if g.count > 1 {
+			g.err.Extensions["affectedCount"] = g.count
+			g.err.Extensions["affectedPaths"] = g.paths
+		}
+	}
+	if a.dropped > 0 {
+		a.errs = append(a.errs, NewError(CodeTooManyErrors, "%d more errors were omitted (Config.MaxErrors = %d)", a.dropped, a.cfg.MaxErrors))
+	}
 }
 
 func extend(path []any, seg any) []any {
@@ -78,7 +123,7 @@ func (a *assembler) fail(n *respNode, path []any, err error) (any, bool) {
 	if err != nil {
 		e := toPublic(err, a.mask)
 		e.Path, e.Locations = path, n.locs
-		a.errs = append(a.errs, e)
+		a.record(e)
 	}
 	return nil, !nonNull(n.typ)
 }

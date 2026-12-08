@@ -39,6 +39,7 @@ type DebugLevel struct {
 	Ms      float64      `json:"ms"`
 	Fetches []DebugFetch `json:"fetches"`
 	Batches []DebugBatch `json:"batches"`
+	Pruned  int          `json:"pruned,omitempty"` // null になると確定したため子を取得しなかった行
 }
 
 // DebugFetch は Store の呼び出し 1 回。
@@ -148,13 +149,14 @@ func (d *debugCollector) plan(p *queryPlan) {
 	}
 }
 
-func (d *debugCollector) levelDone(n int, elapsed time.Duration) {
+func (d *debugCollector) levelDone(n int, elapsed time.Duration, pruned int) {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.level(n).Ms = ms(elapsed)
+	l := d.level(n)
+	l.Ms, l.Pruned = ms(elapsed), pruned
 }
 
 func (d *debugCollector) fetch(ev FetchEvent) {

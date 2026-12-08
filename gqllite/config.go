@@ -19,14 +19,23 @@ type Config struct {
 	BatchMaxKeys  int // Batch 1 回あたりのキー数の既定値（BatchOption の MaxKeys が優先）
 
 	// 実行
-	QueryTimeout time.Duration
-	ASTCacheSize int
+	QueryTimeout  time.Duration
+	ASTCacheSize  int
+	PlanCacheSize int // 計画のキャッシュ（クエリ・operation・変数・主体のロールが同じなら再利用）。0 で無効
+
+	// エラー
+	// SummarizeErrors は、同じエラー（コード・メッセージ・位置が同じ）が複数の path で起きたときに 1 件にまとめる。
+	// 最初の path を path に、ほかを extensions.affectedPaths（最大 MaxAffectedPaths 件）に入れ、件数を extensions.affectedCount に入れる。
+	SummarizeErrors  bool
+	MaxAffectedPaths int
+	MaxErrors        int // errors の最大件数。超えた分は 1 件の TOO_MANY_ERRORS にまとめる。0 なら無制限
 
 	// 環境ごとの切り替え
 	IntrospectionEnabled bool
 	PlaygroundEnabled    bool
 	MaskInternalErrors   bool
-	DebugEnabled         bool // X-Gqllite-Debug: 1 のリクエストに extensions.debug（SQL・計画・時間）を付ける。本番では無効にする
+	DebugEnabled         bool   // X-Gqllite-Debug: 1 のリクエストに extensions.debug（SQL・計画・時間）を付ける。本番では無効にする
+	DebugRole            string // 空でなければ、このロールを持つ主体にだけ debug を返す（ステージング向け）
 
 	// HTTP
 	EndpointPath   string
@@ -49,6 +58,10 @@ func DefaultConfig() Config {
 		BatchMaxKeys:         1000,
 		QueryTimeout:         10 * time.Second,
 		ASTCacheSize:         1000,
+		PlanCacheSize:        1000,
+		SummarizeErrors:      true,
+		MaxAffectedPaths:     20,
+		MaxErrors:            100,
 		IntrospectionEnabled: false,
 		PlaygroundEnabled:    false,
 		MaskInternalErrors:   true,
@@ -90,6 +103,15 @@ func (c Config) Validate() error {
 	}
 	if c.QueryTimeout <= 0 {
 		return fmt.Errorf("gqllite: config QueryTimeout must be > 0")
+	}
+	for name, v := range map[string]int{"ASTCacheSize": c.ASTCacheSize, "PlanCacheSize": c.PlanCacheSize, "MaxErrors": c.MaxErrors, "MaxAffectedPaths": c.MaxAffectedPaths} {
+		if v < 0 {
+			return fmt.Errorf("gqllite: config %s must be >= 0 (got %d)", name, v)
+		}
+	}
+	// debug は SQL・内部エラーの詳細を返すので、内部エラーを隠す設定（本番）と組み合わせるのは設定ミスとみなす
+	if c.DebugEnabled && c.MaskInternalErrors && c.DebugRole == "" {
+		return fmt.Errorf("gqllite: config DebugEnabled exposes SQL and internal errors, but MaskInternalErrors is on; disable debug in production or restrict it with DebugRole")
 	}
 	return nil
 }
