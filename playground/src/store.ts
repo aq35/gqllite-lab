@@ -12,6 +12,7 @@ export interface ResponseInfo {
   json?: any
   error?: string
   at: number
+  apq?: 'hit' | 'registered' // APQ で送ったときの結果
 }
 
 export interface Tab {
@@ -54,7 +55,8 @@ export interface ServerConfig {
   debugAvailable: boolean
   introspection: boolean
   version: string
-  limits: { maxDepth: number; maxAliases: number; maxPageSize: number }
+  limits: { maxDepth: number; maxAliases: number; maxPageSize: number; maxCost?: number }
+  persisted?: '' | 'apq' | 'trusted'
   defaultHeaders: Record<string, string>
   defaultQuery: string
 }
@@ -77,9 +79,10 @@ export const state = reactive({
   history: [] as HistoryItem[],
   theme: 'light' as 'light' | 'dark',
   side: 'collections' as 'collections' | 'history' | 'explorer',
-  right: 'response' as 'response' | 'debug' | 'docs' | 'diff',
+  right: 'response' as 'response' | 'debug' | 'docs' | 'diff' | 'types',
   bottom: 'variables' as 'variables' | 'headers',
   debug: true,
+  apq: false, // Automatic Persisted Queries で送る（まずハッシュだけ、未登録なら本文付きで送り直す）
 })
 
 export function activeTab(): Tab {
@@ -99,6 +102,7 @@ interface Persisted {
   history: HistoryItem[]
   theme: 'light' | 'dark'
   debug: boolean
+  apq: boolean
 }
 
 export function load(server: ServerConfig) {
@@ -131,10 +135,11 @@ export function load(server: ServerConfig) {
   state.history = saved.history ?? []
   state.theme = saved.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   state.debug = saved.debug ?? true
+  state.apq = saved.apq ?? false
 
   let timer = 0
   watch(
-    () => [state.envs, state.activeEnvId, state.tabs, state.activeTabId, state.collections, state.history, state.theme, state.debug],
+    () => [state.envs, state.activeEnvId, state.tabs, state.activeTabId, state.collections, state.history, state.theme, state.debug, state.apq],
     () => {
       clearTimeout(timer)
       timer = window.setTimeout(save, 300)
@@ -154,6 +159,7 @@ function save() {
     history: state.history,
     theme: state.theme,
     debug: state.debug,
+    apq: state.apq,
   }
   try {
     localStorage.setItem(KEY, JSON.stringify(p))

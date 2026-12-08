@@ -2,7 +2,8 @@
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import type { GraphQLSchema } from 'graphql'
 import { state, activeTab, activeEnv, newTab, uid, exportData, importData, type Tab, type SavedRequest, type HistoryItem } from './store'
-import { analyze, formatBytes, lineDiff, loadSchema, prepare, prettify, send, toCurl, toFetch } from './gql'
+import { analyze, formatBytes, lineDiff, loadSchema, prepare, prettify, send, sendAPQ, toCurl, toFetch } from './gql'
+import { genTypes } from './typegen'
 import CodeEditor from './components/CodeEditor.vue'
 import JsonNode from './components/JsonNode.vue'
 import DocsPanel from './components/DocsPanel.vue'
@@ -33,6 +34,32 @@ const shown = computed(() => {
   return out
 })
 const debugInfo = computed(() => resp.value?.json?.extensions?.debug ?? null)
+// サーバーが見積もったコスト（debug か、上限超過のエラーから）
+const cost = computed<number | null>(() => {
+  const j = resp.value?.json
+  if (!j) return null
+  const d = j.extensions?.debug
+  if (typeof d?.cost === 'number' && d.sets?.length) return d.cost // 計画まで進んだときだけ
+  const e = (j.errors ?? []).find((e: any) => e.extensions?.code === 'QUERY_TOO_COSTLY')
+  return e ? e.extensions.cost : null
+})
+// エラーの要約（同じエラーがまとめられたときの件数と path）
+const errorSummary = computed(() => ((resp.value?.json?.errors ?? []) as any[]).map(e => ({
+  code: e.extensions?.code ?? '',
+  message: e.message,
+  path: (e.path ?? []).join('.'),
+  count: e.extensions?.affectedCount ?? 1,
+  more: (e.extensions?.affectedPaths ?? []).map((p: any[]) => p.join('.')),
+})))
+const types = computed(() => {
+  if (!schema.value) return { text: '', error: 'スキーマを読み込めていません（introspection が無効か、接続できません）' }
+  if (analysis.value.error) return { text: '', error: analysis.value.error }
+  try {
+    return { text: genTypes(schema.value, tab.value.query, tab.value.operationName), error: '' }
+  } catch (e) {
+    return { text: '', error: (e as Error).message }
+  }
+})
 const diff = computed(() => {
   const a = tab.value.prev, b = tab.value.response
   if (!a || !b) return null
@@ -80,7 +107,7 @@ async function run() {
     return
   }
   t.running = true
-  const r = await send(p)
+  const r = state.apq && state.server?.persisted === 'apq' ? await sendAPQ(p) : await send(p)
   t.running = false
   if (t.response) t.prev = t.response
   t.response = r
@@ -308,7 +335,9 @@ onMounted(() => window.addEventListener('keydown', onKey))
           </select>
           <span class="metric" :class="{ over: analysis.depth > limits.maxDepth }" title="深さ（サーバーの上限と比較）">depth {{ analysis.depth }}/{{ limits.maxDepth }}</span>
           <span class="metric" :class="{ over: analysis.aliases > limits.maxAliases }" title="エイリアス数">aliases {{ analysis.aliases }}/{{ limits.maxAliases }}</span>
+          <span v-if="cost !== null" class="metric" :class="{ over: !!limits.maxCost && cost > limits.maxCost }" title="サーバーが見積もったコスト（前回の実行。おおよそ返しうる行数）">cost {{ cost }}/{{ limits.maxCost || '∞' }}</span>
           <span v-if="analysis.error" class="metric over" :title="analysis.error">syntax error</span>
+          <label v-if="state.server?.persisted === 'apq'" class="metric" title="Automatic Persisted Queries: まずハッシュだけ送り、未登録なら本文付きで送り直す"><input type="checkbox" v-model="state.apq" /> APQ</label>
           <span class="spacer" />
           <button @click="doPrettify" title="整形">Prettify</button>
           <button @click="duplicateTab">Duplicate</button>
@@ -339,6 +368,7 @@ onMounted(() => window.addEventListener('keydown', onKey))
           <button :class="{ on: state.right === 'debug' }" @click="state.right = 'debug'">Debug</button>
           <button :class="{ on: state.right === 'docs' }" @click="state.right = 'docs'">Docs</button>
           <button :class="{ on: state.right === 'diff' }" @click="state.right = 'diff'">Diff</button>
+          <button :class="{ on: state.right === 'types' }" @click="state.right = 'types'" title="この operation の結果と変数の TypeScript 型">Types</button>
         </nav>
         <div class="result-body">
           <template v-if="state.right === 'response'">
@@ -348,11 +378,20 @@ onMounted(() => window.addEventListener('keydown', onKey))
                 <span :class="['st', statusClass]">{{ resp.status || 'ERR' }}</span>
                 <span>{{ Math.round(resp.ms) }} ms</span><span>{{ formatBytes(resp.size) }}</span>
                 <span v-if="resp.json?.errors?.length" class="st warn">{{ resp.json.errors.length }} errors</span>
+                <span v-if="resp.apq" class="st" :title="resp.apq === 'hit' ? 'ハッシュだけで実行できました' : '本文を送って登録しました'">APQ {{ resp.apq }}</span>
                 <span class="spacer" />
                 <input v-model="search" placeholder="検索" class="find" />
                 <button @click="copy(resp.body)">Copy</button>
               </div>
               <div v-if="resp.error" class="err pad">{{ resp.error }}</div>
+              <div v-if="errorSummary.length" class="errsum">
+                <div v-for="(e, i) in errorSummary" :key="i" class="erow">
+                  <span class="ecode">{{ e.code }}</span>
+                  <span class="epath">{{ e.path || '(リクエスト全体)' }}</span>
+                  <span v-if="e.count > 1" class="count" :title="e.more.join('\n')">×{{ e.count }}</span>
+                  <span class="msg">{{ e.message }}</span>
+                </div>
+              </div>
               <div class="tree">
                 <JsonNode v-if="shown" :value="shown" :depth="0" :search="search" last />
                 <pre v-else>{{ resp.body }}</pre>
@@ -361,6 +400,15 @@ onMounted(() => window.addEventListener('keydown', onKey))
           </template>
           <DebugPanel v-else-if="state.right === 'debug'" :debug="debugInfo" :available="!!state.server?.debugAvailable" />
           <DocsPanel v-else-if="state.right === 'docs'" :schema="schema" />
+          <div v-else-if="state.right === 'types'" class="types">
+            <div class="status">
+              <span>現在の operation の TypeScript 型（スキーマとクエリから生成）</span>
+              <span class="spacer" />
+              <button :disabled="!types.text" @click="copy(types.text)">Copy</button>
+            </div>
+            <div v-if="types.error" class="err pad">{{ types.error }}</div>
+            <pre v-else class="code">{{ types.text }}</pre>
+          </div>
           <div v-else class="diff">
             <div v-if="!diff" class="hint pad">同じタブで 2 回実行すると、前回のレスポンスとの差分が出ます。</div>
             <template v-else>
@@ -459,6 +507,13 @@ aside, .editor, .result { display: flex; flex-direction: column; min-height: 0; 
 .good-text { color: var(--ok); } .bad-text { color: var(--err); }
 .find { width: 120px; }
 .tree { padding: 8px 10px; }
+.errsum { padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 12px; display: flex; flex-direction: column; gap: 3px; }
+.erow { display: flex; gap: 8px; align-items: baseline; }
+.erow .ecode { flex-shrink: 0; white-space: nowrap; font-weight: 700; color: var(--err); font-family: var(--mono); }
+.erow .epath { flex-shrink: 0; white-space: nowrap; font-family: var(--mono); color: var(--muted); }
+.erow .count { background: var(--warnbg); color: var(--warn); border-radius: 3px; padding: 0 5px; cursor: help; }
+.erow .msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.types pre.code { margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: 12px; white-space: pre; }
 .err { color: var(--err); }
 .difflines { margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: 12px; }
 .dadd { background: #e6ffec; color: #1a7f37; } .ddel { background: #ffebe9; color: #cf222e; }

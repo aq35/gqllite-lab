@@ -25,7 +25,7 @@ function formatSQL(s: string) {
         </div>
       </div>
       <div class="summary">
-        total {{ fmt(debug.timingMs.total) }}ms · depth {{ debug.depth }} · aliases {{ debug.aliases }} ·
+        total {{ fmt(debug.timingMs.total) }}ms · depth {{ debug.depth }} · aliases {{ debug.aliases }} · cost {{ debug.cost ?? '-' }} ·
         {{ debug.levels.length }} levels · {{ sqlCount }} SQL ·
         {{ debug.levels.reduce((n: number, l: any) => n + l.batches.length, 0) }} batch calls
       </div>
@@ -67,7 +67,7 @@ function formatSQL(s: string) {
       </div>
       <div v-else>
         <div v-for="s in debug.sets" :key="s.id" class="set">
-          <div><b>Set {{ s.id }}</b> · L{{ s.level }} · {{ s.type }} ← {{ s.table }} · {{ s.origin }}</div>
+          <div><b>Set {{ s.id }}</b> · L{{ s.level }} · {{ s.type }} ← {{ s.table || '(Go の値)' }} · {{ s.origin }} · 推定 {{ s.estRows ?? '?' }} 行</div>
           <div v-if="s.page" class="cols">{{ s.page }}</div>
           <div class="cols">columns: {{ s.columns.join(', ') }}</div>
           <div class="cols">values: {{ (s.values ?? []).join(' → ') }}</div>

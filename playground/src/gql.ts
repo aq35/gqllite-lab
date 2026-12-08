@@ -26,7 +26,25 @@ export function parseJSONObject(text: string, what: string): Record<string, any>
 export interface Prepared {
   url: string
   headers: Record<string, string>
-  body: { query: string; variables: Record<string, any>; operationName?: string }
+  body: { query?: string; variables: Record<string, any>; operationName?: string; extensions?: Record<string, any> }
+}
+
+// sha256 はクエリ本文のハッシュ（APQ の sha256Hash。小文字 16 進）。
+export async function sha256(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+// sendAPQ は APQ の手順で送る: ハッシュだけ → PERSISTED_QUERY_NOT_FOUND なら本文とハッシュ。
+// 戻り値の apq は "hit"（ハッシュだけで実行できた）か "registered"（本文を送って登録した）。
+export async function sendAPQ(p: Prepared): Promise<ResponseInfo> {
+  const query = p.body.query ?? ''
+  const extensions = { persistedQuery: { version: 1, sha256Hash: await sha256(query) } }
+  const first = await send({ ...p, body: { ...p.body, query: undefined, extensions } })
+  const notFound = first.json?.errors?.some((e: any) => e.extensions?.code === 'PERSISTED_QUERY_NOT_FOUND')
+  if (!notFound) return { ...first, apq: 'hit' }
+  const second = await send({ ...p, body: { ...p.body, extensions } })
+  return { ...second, ms: first.ms + second.ms, apq: 'registered' }
 }
 
 export function prepare(tab: Tab, env: Env, debug: boolean): Prepared {

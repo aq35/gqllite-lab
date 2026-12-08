@@ -12,7 +12,7 @@ async function boot() {
   } catch {
     cfg = {
       endpoint: '/graphql', debugAvailable: false, introspection: true, version: 'dev',
-      limits: { maxDepth: 10, maxAliases: 15, maxPageSize: 100 }, defaultHeaders: {}, defaultQuery: '{ __typename }\n',
+      limits: { maxDepth: 10, maxAliases: 15, maxPageSize: 100, maxCost: 0 }, persisted: '', defaultHeaders: {}, defaultQuery: '{ __typename }\n',
     }
   }
   if (cfg.endpoint.startsWith('/')) cfg.endpoint = location.origin + cfg.endpoint

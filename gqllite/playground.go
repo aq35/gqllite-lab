@@ -15,7 +15,7 @@ import (
 var playgroundFiles embed.FS
 
 // Version は Playground に表示するバージョン。
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 // playgroundCSP はスクリプトを自分自身のオリジンに限る。connect-src はほかの環境のエンドポイントも叩けるように開けておく。
 const playgroundCSP = "default-src 'self'; script-src 'self'; connect-src *; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -26,6 +26,7 @@ type playgroundConfig struct {
 	Introspection  bool              `json:"introspection"`
 	Version        string            `json:"version"`
 	Limits         playgroundLimits  `json:"limits"`
+	Persisted      string            `json:"persisted"` // "" / "apq" / "trusted"
 	DefaultHeaders map[string]string `json:"defaultHeaders"`
 	DefaultQuery   string            `json:"defaultQuery"`
 }
@@ -77,6 +78,7 @@ func (h *Handler) servePlaygroundConfig(w http.ResponseWriter, _ *http.Request) 
 		Introspection:  h.cfg.IntrospectionEnabled,
 		Version:        Version,
 		Limits:         playgroundLimits{h.cfg.MaxDepth, h.cfg.MaxAliases, h.cfg.MaxPageSize, h.cfg.MaxCost},
+		Persisted:      string(h.cfg.PersistedQueries),
 		DefaultHeaders: headers,
 		DefaultQuery:   query,
 	})
