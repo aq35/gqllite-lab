@@ -371,7 +371,8 @@ func Lt[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlr
 // In は「列 IN (引数のリスト)」。引数はリスト型（[X!]）にする。空のリストは「一致なし」。
 func In[T, V any](c Column[T, V]) FilterCond[T] { return FilterCond[T]{c.n, sqlrepo.OpIn} }
 
-// Contains は文字列の部分一致（LIKE '%引数%'。% と _ は文字として扱う）。大文字・小文字の区別は DB の照合順序に従う。
+// Contains は文字列の部分一致（LIKE '%引数%'。% と _ は文字として扱う）。
+// 大文字・小文字は区別しない（MySQL は既定の照合順序、PostgreSQL は ILIKE、Memory も同じ）。
 func Contains[T any, V ~string](c Column[T, V]) FilterCond[T] {
 	return FilterCond[T]{c.n, sqlrepo.OpContains}
 }

@@ -5,8 +5,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| ステータス | Draft v0.2（設計確定版）。v0.1 と v0.2 の機能、および Vue 製 Playground を実装済み（§18 の実装メモ） |
-| 対象 | Go 1.25+ / MySQL 8.0 / sqlx |
+| ステータス | Draft v0.3。v0.1〜v0.3 の機能と Vue 製 Playground を実装済み（§18 の実装メモ） |
+| 対象 | Go 1.25+ / MySQL 8.0・PostgreSQL 13+ / sqlx |
 | 最終更新 | 2026-12-08 |
 
 ### 改訂履歴
@@ -15,6 +15,7 @@
 |---|---|
 | v0.1 | スキーマにディレクティブ（`@table` `@dbColumn` `@batchLoader` `@requires` など）を埋め込む方式。PR #1 のプロトタイプ（`internal/gqllite`）はこの方式で実装されている |
 | **v0.2** | **方式を転換**。公開スキーマにはマッピングを書かない。マッピング・依存・計算・バッチは Go コードで宣言的に登録する。業務処理は値だけを受け取る純粋関数にする。取得計画とレスポンス計画を分離する。v0.1 の ADR-2 / ADR-6 / ADR-7 と §5（ディレクティブ仕様）・§6（ジェネレータ）は廃止（§2 で明示） |
+| v0.3 | 方式は v0.2 のまま機能を追加: Union / Interface（`OneOf`）、フィルタ・並び順の引数、Go の値を取得元とするオブジェクト型（`BindSource`）、コスト分析、Persisted Query、OpenTelemetry、PostgreSQL、JWT 認証、計画のキャッシュ、要約エラー（R4）、null になる行の子の取得の省略（R5）。詳細は §18 の v0.3 の実装メモ |
 
 ---
 
@@ -925,25 +926,28 @@ carriers (CarrierConnection!, S1)
 ### 15.2 リクエスト時に拒否する（I/O の前）
 
 - パース・検証のエラー、Mutation / Subscription の operation
-- 深さ・エイリアス数・`first` の上限を超えた、カーソルが不正
+- 深さ・エイリアス数・`first` の上限を超えた、カーソルが不正（並び順が違うカーソルを含む）
+- 見積もったコストが `Config.MaxCost` を超えた（`QUERY_TOO_COSTLY`。§18 v0.3）
+- フィルタの引数が不正（`IN` の件数が多すぎるなど）
+- Persisted Query: 未登録のハッシュ（APQ）、許可リストに無いクエリ（trusted）、本文とハッシュの不一致
 - Introspection が無効なときの `__schema` / `__type`
 - 本文のサイズ超過、`application/json` 以外の Content-Type
 
-### 15.3 v0.1 で未対応（将来の拡張）
+### 15.3 v0.1 で未対応だった機能（将来の拡張）
 
 | 機能 | 予定 |
 |---|---|
-| Union / Interface（実行時に型が決まるもの） | v0.3 |
+| Union / Interface（実行時に型が決まるもの） | **v0.3 で実装**（`OneOf`） |
 | ページング以外の引数（計算フィールドの引数） | **v0.2 で実装**（`gqllite.Arg`） |
-| フィルタ・並び順を指定する引数 | v0.3 |
+| フィルタ・並び順を指定する引数 | **v0.3 で実装**（`Filter`・`SortBy`） |
 | 単一対象の取得（`LoadEach`） | **v0.2 で実装**（保証範囲外であることを起動時に警告） |
-| 外部サービスを取得元とするオブジェクト型（リレーションの取得元をカスタムにする） | v0.3 に延期 |
+| 外部サービスを取得元とするオブジェクト型（リレーションの取得元をカスタムにする） | **v0.3 で実装**（`BindSource`・`Nested`） |
 | フィールド名定数のコード生成、型付きの入力 | **v0.2 で実装**（`gqllite gen`、`DeriveStruct`） |
 | スコープの無い共有マスタテーブル（`Unscoped`） | **v0.2 で実装**（`NewUnscopedTable`） |
 | リクエストをまたいだキャッシュ・共有 | 未定 |
-| コスト分析、Persisted Query、OpenTelemetry | v0.3 |
+| コスト分析、Persisted Query、OpenTelemetry | **v0.3 で実装** |
 | Vue 製 Playground（v0.1 設計書 §16） | **前倒しで実装**（§18 の実装メモ） |
-| PostgreSQL | 未定 |
+| PostgreSQL | **v0.3 で実装**（`sqlrepo.Postgres`） |
 | `@defer` / `@stream` | 対応しない（introspection からも隠す） |
 
 ---
@@ -954,7 +958,7 @@ v0.1 設計書の §11・§12・§13・§14・§15・§17 を、次の点だけ�
 
 | 項目 | v0.2 での扱い |
 |---|---|
-| 負荷制限 | 深さ・エイリアス数・`first` の上限（`min(MaxFirst, Config.MaxPageSize)`）を計画時に検証する。コスト分析（`@cost`）はディレクティブを使わない形に作り直す必要があるので v0.3 に延期 |
+| 負荷制限 | 深さ・エイリアス数・`first` の上限（`min(MaxFirst, Config.MaxPageSize)`）を計画時に検証する。コスト分析は v0.3 で、ディレクティブを使わずに計画から見積もる形で実装した（§18 v0.3） |
 | HTTP | `POST /graphql`（`application/json` のみ）、CORS、本文サイズの上限。開発用の `HeaderAuthenticator`（`X-Tenant-ID` / `X-User-ID` / `X-Roles` をそのまま信用する）と、本番用に差し替える `Authenticator` を用意する |
 | Introspection | スキーマに内部用の情報が無いので、そのまま返す。隠すのは `@defer` だけ。本番では無効 |
 | Playground | v0.1 は GraphiQL（CDN）。v0.2 で Vue 製（`go:embed` で同梱、CDN なし）に置き換えた |
@@ -1104,9 +1108,29 @@ v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分
 | v0.1 設計書 §16 との差分 | 状態の保存は Pinia / Dexie ではなく `localStorage`（レスポンス本文は保存しない）。TypeScript 型の生成プレビューは作っていない。CI で `npm ci && npm run build` を実行し、コミット済みの dist と一致することを確かめる |
 | 未実装 | カスタムの取得元を持つオブジェクト型（v0.3 へ）、要約エラー（R4）、null 伝播で消える枝の取得の省略（R5） |
 
-### v0.3 以降
+### v0.3 の実装メモ
 
-- Union / Interface、フィルタ、コスト分析、Persisted Query、OpenTelemetry、カスタムの取得元を持つオブジェクト型（v0.3）
+| 項目 | 実装 |
+|---|---|
+| 計画のキャッシュ（R10） | 計画は実行中に変更しないので、リクエストをまたいで共有できる。キーは「クエリ・operation 名・変数（正規化した JSON）・主体の状態（認証済みか・並べ替えたロール）」。フィールド認可はロールで決まるのでテナントや主体の ID は入れない。`Config.PlanCacheSize`（既定 1000、0 で無効）。`Stats.PlanCached` |
+| 要約エラー（R4） | `Config.SummarizeErrors`（既定 true）なら、コード・メッセージ・位置が同じエラーを 1 件にまとめ、最初の path を `path` に、件数を `extensions.affectedCount` に、ほかの path を `extensions.affectedPaths`（最大 `MaxAffectedPaths` 件）に入れる。`MaxErrors`（既定 100）を超えた分は 1 件の `TOO_MANY_ERRORS` にまとめる。Batch 全体の失敗で 20 行が null になっても、エラーは 1 件 |
+| 子の取得の省略（R5） | 各階層を取得した後、「この行を書くすべての位置で、Non-Null の値かリレーションのキーが失敗している」行に印を付け、その行からは子のキーを集めない（`Stats.PrunedRows`、debug の `pruned`）。計画は変えず、ExecState だけで判定する |
+| debug の制限 | `DebugEnabled` と `MaskInternalErrors` の組み合わせ（本番の設定に debug を足したもの）は起動時に拒否する。ステージングで使うときは `DebugRole` でロールを限定する。有効なら起動時に警告ログを出す |
+| フィルタと並び順 | `List` / `HasMany` の `ListOption` に `Filter(arg, Eq(col))`（`Gte`・`Lte`・`Gt`・`Lt`・`In`・`Contains` も）と `SortBy(arg, map[enum値][]Order)` を書く。引数の型と列の型は起動時に照合する。条件は `sqlrepo.Cond` の許可リスト（演算子は固定、列は登録済みのもの）で SQL にし、値は必ずプレースホルダーで渡す。`Contains` の `%` と `_` はエスケープし、大文字・小文字は区別しない。条件はページの取得と `totalCount` の両方に入る。カーソルに並び順の署名を入れ、別の並び順のカーソルを拒否する |
+| Go の値を取得元とするオブジェクト型 | `BindSource[T](r, "Weather")` でテーブルの無いオブジェクト型を登録し、フィールドは `Prop(func(T) V)`（値の一部）や `DeriveN` で書く。親から `Nested(v)`・`NestedOpt(v)`・`NestedList(v)` で入る（`v` は Batch の結果など、親の行の値）。子の集合は親の行の値から SQL なしで作る。値の中のキーから `BelongsTo` などでテーブルへ戻れる。サンプルは `Carrier.weather`（天気サービスを地点でまとめて 1 回呼ぶ）。どの `Nested` からも使われない `BindSource` は起動時に拒否する |
+| Union / Interface | `OneOf(判別値, When(tag, fk, table, key)...)`（外部キーが NULL になりうるなら `WhenOpt`）。判別値で行ごとに参照先のテーブルを選び、分岐ごとに 1 回の取得にまとめる。`__typename` と型条件付きのフラグメントは選ばれた型で解決する。フィールドの型が Union / Interface であること、分岐の型がその実装・メンバーであること、判別値の重複を起動時に検証する。どの分岐にも当たらない行は null。サンプルは `interface Machine` と `Pilot.assignedTo` |
+| コスト分析 | 計画の各集合の行数を見積もる（Lookup は 1、一覧・Connection は 親 × `first`、ページングの無いリストは 親 × `CostListEstimate`（既定 10）、BelongsTo・OneOf の分岐・Nested は 親と同じ）。コストは「SQL を発行する集合ごとに 1 + 推定行数（件数の取得は +1）+ Batch 1 回ごとに 1 + LoadEach は推定行数」。`Config.MaxCost`（既定 20000、0 で無制限）を超えたら I/O の前に `QUERY_TOO_COSTLY`（`extensions.cost`・`maxCost`）。同じ引数のエイリアスは 1 つの集合にまとまるのでコストも 1 回分。`Stats.Cost`、debug の `cost` と集合ごとの `estRows`、ログの `cost`、Playground の `config.json` の `maxCost` |
+| Persisted Query | `Request.Extensions.persistedQuery.sha256Hash`（Apollo 互換）。`Config.PersistedQueries` が `apq` なら、ハッシュだけのリクエストを LRU（`APQCacheSize`）から引き、無ければ `PERSISTED_QUERY_NOT_FOUND`。本文とハッシュが来たら一致を確かめて登録する。`trusted` なら `Config.TrustedDocuments`（ハッシュ → 本文。起動時にハッシュを検証）にあるクエリだけを実行し、それ以外は `PERSISTED_QUERY_NOT_ALLOWED`。開発用の設定は `apq`、本番の既定は無効。サンプルサーバーは `GQLLITE_PERSISTED` と `GQLLITE_TRUSTED_DOCUMENTS`（クエリの配列かハッシュ → 本文の JSON） |
+| OpenTelemetry | 本体は OpenTelemetry に依存しない。`Hooks.OnRequest`（リクエストの context を差し替え、終わりに Response を受け取る）を追加し、`FetchEvent`・`BatchEvent` に context と開始時刻を持たせた。`gqllite/otelgqllite.Hooks(tp)` がリクエストのスパン（operation 名・コスト・取得回数・エラーコード・テナント）と、その子の取得・Batch のスパンを作る。クエリ本文は既定では記録しない（`WithQuery()` で記録）。`CombineHooks` で `gqltest.Record` と併用できる |
+| PostgreSQL | `sqlrepo` は MySQL の形（`` `識別子` `` と `?`）で SQL を組み立て、`Repo` が実行前に方言（`sqlrepo.Postgres`）に合わせて書き換える（`"識別子"`・`$n`・`Contains` は `ILIKE`・NULL の並び順を MySQL と揃える `NULLS FIRST/LAST`）。生成する SQL に文字列リテラルが無く、識別子は許可リストの文字だけなので、字句の置換で正しい。`VerifyDatabase` は `information_schema` を `current_schema()` で読む。ドライバは pgx（`stdlib`）。テストは `GQLLITE_TEST_PG_DSN` で同じ結合テストを PostgreSQL でも流し、CI に `postgres:16` を加えた。DDL は `example/carrier/db/schema_postgres.sql`（seed はそのまま使える） |
+| JWT 認証 | `gqllite/jwtauth.New(Config)` が `Authenticator` を返す。HMAC（32 バイト以上）・固定の公開鍵・JWKS（定期的に取り直し、知らない `kid` では取り直す。ただし 30 秒に 1 回まで）。`exp` は必須、`iss`・`aud` は必須、アルゴリズムは鍵の種類に固定（`none` と、公開鍵を HMAC の鍵に使わせる攻撃を拒否）。テナントはクレーム（既定 `tenant_id`）からだけ取る。サンプルサーバーは `GQLLITE_JWT_*` があれば使い、`GQLLITE_ENV=production` でヘッダー認証のまま起動することを拒否する |
+| Playground | Types タブ（現在の operation の結果と変数の TypeScript 型。Union / Interface は `__typename` で絞り込める判別可能 Union）、前回の実行のコストと上限、APQ で送るスイッチ（サーバーが `apq` のとき）、要約エラーの一覧（件数と path）、Debug にコストと推定行数 |
+
+### v0.4 以降
+
+- Mutation（別の設計が必要。トランザクションと認可の扱い）
+- リクエストをまたいだデータのキャッシュ
+- コストの重みをフィールドごとに指定する（今は行数だけ）
 
 ### PR #1 のプロトタイプからの移行
 
@@ -1148,12 +1172,12 @@ v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分
 | R1 | フィールド名の文字列（`c.Field("canDispatch", ...)`）は起動時にしか検査できない | **v0.2 で対応**: `gqllite gen` が定数を生成する（`schema.Carrier.CanDispatch`）。それまでは起動時エラーで検出する（本番に出る前に CI の起動テストで止まる） |
 | R2 | `Col` のセレクタからフィールドを特定する方法 | ゼロ値の `*T` に対してセレクタを呼び、返ってきたポインタを `reflect` のフィールドのアドレスと比べる（`unsafe` は不要）。設計時に試作プログラムで、埋め込み構造体の探索と、フィールド以外を指すセレクタの拒否を確認した。埋め込み構造体とその先頭フィールドは同じアドレスになるため、**アドレスに加えて型も一致すること**を条件にする必要がある。セレクタが毎回同じフィールドを返すこと（条件分岐しないこと）は前提とし、検証はしない |
 | R3 | `db` タグを持つ構造体を `domain` に置くと、ドメインが DB の列名を知ることになる | 指示どおり `db` タグを唯一の情報源にした。ドメインと DB の列名を切り離したい場合は、列定義だけを持つ `store` パッケージに構造体を分けてもよい（gqllite 側の変更は不要）。どちらにするかはアプリケーションの判断 |
-| R4 | Batch 全体が失敗すると、行の数だけエラーが出る（20 行なら 20 件） | GraphQL の仕様（path ごとのエラー）に従った。エラー件数の上限と、要約エラー（`extensions.affectedPaths`）を v0.2 で検討する |
-| R5 | レスポンスを最後に組み立てるので、null 伝播で消える枝の下も取得する | エラー時だけの無駄なので v0.1 では許容する。必要になれば「Non-Null の失敗が確定した ObjectSet の子を、次の階層で取得しない」最適化を入れる（計画は変えずに ExecState 側で判定できる） |
+| R4 | Batch 全体が失敗すると、行の数だけエラーが出る（20 行なら 20 件） | **v0.3 で対応**: 同じエラーを 1 件にまとめ、`extensions.affectedCount`・`affectedPaths` を付ける。件数の上限（`MaxErrors`）を超えた分は `TOO_MANY_ERRORS` 1 件にする。path ごとのエラーが必要なら `SummarizeErrors: false` |
+| R5 | レスポンスを最後に組み立てるので、null 伝播で消える枝の下も取得する | **v0.3 で対応**: 各階層の後で、すべての位置で null になると確定した行の子のキーを集めない（ExecState だけで判定し、計画は変えない） |
 | R6 | 機微な列を、広く公開される計算の入力に使うと間接的に漏れる | フレームワークでは防げない（§10.4）。**v0.2 で対応**: `gqllite explain` の逆引きで確認し、golden ファイルで変更をレビューに出す |
 | R7 | `DeriveN` の上限が 4 個 | 5 個以上は `DeriveRow`（実行時の検査）か、**v0.2 の `DeriveStruct`**（起動時に構造体と照合）を使う |
 | R8 | スコープの無い共有マスタ（国コードなど） | **v0.2 で対応**: `NewUnscopedTable(..., reason)`。理由を起動ログに出し、`explain` にも表示する |
 | R9 | `Lookup` の引数（ID は文字列）から K への変換 | v0.1 は `string` / `int64` のみ。`"01"` と `1` のように、MySQL では同じ値として比較されるが Go のキーとしては違うものの扱いは、変換後の K で比較することで解消する |
-| R10 | 計画のキャッシュ | v0.1 は AST だけをキャッシュし、計画はリクエストごとに作る。計画は変数（`@skip`・`first`）とフィールド認可（主体）に依存するので、キャッシュするにはキーの設計が必要 |
+| R10 | 計画のキャッシュ | **v0.3 で対応**: キーを「クエリ・operation・変数・認証の有無とロール」にしてキャッシュする。計画は実行中に変更しない（実行の状態は ExecState だけに持つ）ことをテストで確かめている |
 | R11 | 業務関数の純粋性はフレームワークでは検査できない | 規約とレビューで担保する。panic だけは recover する |
 | R12 | `estimatedArrival` のように、外部サービスが遅いとリクエスト全体が遅くなる | Batch ごとのタイムアウト（§8.5）で上限を決め、超えたら null + `TIMEOUT` で部分成功を返す |

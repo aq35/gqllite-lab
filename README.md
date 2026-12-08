@@ -1,8 +1,8 @@
 # gqllite-lab
 
-Query 専用・gqlgen 非依存の GraphQL 実行エンジン（Go + MySQL 8.0）。構文解析と検証だけ [vektah/gqlparser](https://github.com/vektah/gqlparser) を使う。
+Query 専用・gqlgen 非依存の GraphQL 実行エンジン（Go + MySQL 8.0 / PostgreSQL）。構文解析と検証だけ [vektah/gqlparser](https://github.com/vektah/gqlparser) を使う。
 
-- 設計書: [docs/design.md](docs/design.md)（v0.2。実装状況は §18 の実装メモ）
+- 設計書: [docs/design.md](docs/design.md)（v0.3。実装状況は §18 の実装メモ）
 - 公開スキーマは純粋な API 契約（内部ディレクティブなし）。DB の列・依存関係・計算・外部サービスの一括取得・権限は、Go コードで宣言的に登録する
 
 ```go
@@ -30,6 +30,20 @@ v0.2 では次も使える。
 | フィールド名の定数 | `go generate ./example/carrier`（`gqllite gen`）→ `schema.Carrier.CanDispatch` |
 | 列の流れの確認 | `go run ./cmd/server -explain`（どの列・Batch がどの公開フィールドに流れるか） |
 
+v0.3 で加えたもの。
+
+| 機能 | 例 |
+|---|---|
+| フィルタ・並び順の引数 | `gqllite.List(carriers, gqllite.Filter("status", gqllite.Eq(carrierStatus)), gqllite.Filter("nameContains", gqllite.Contains(carrierName)), gqllite.SortBy("orderBy", map[string][]gqllite.Order{"NAME": {carrierName.Asc(), carrierID.Asc()}}))` |
+| Go の値を取得元とする型 | `gqllite.BindSource[weather.Report](r, "Weather")` と `c.Field("weather", gqllite.NestedOpt(report))`（天気サービスの結果をそのままオブジェクトとして書く） |
+| Union / Interface | `p.Field("assignedTo", gqllite.OneOf(assignedType, gqllite.WhenOpt("CARRIER", assignedID, carriers, carrierID), gqllite.WhenOpt("DRONE", assignedID, drones, droneID)))` |
+| コスト分析 | `Config.MaxCost`（推定行数の上限。超えたら I/O の前に `QUERY_TOO_COSTLY`） |
+| Persisted Query | `Config.PersistedQueries = gqllite.PersistedAPQ`（Apollo 互換）か `PersistedTrusted` + `TrustedDocuments`（許可リスト） |
+| OpenTelemetry | `eng.SetHooks(gqllite.CombineHooks(eng.Hooks(), otelgqllite.Hooks(tp)))` |
+| PostgreSQL | `sqlrepo.NewPostgresRepo(db, 500)`（ドライバは pgx） |
+| JWT 認証 | `jwtauth.New(jwtauth.Config{Issuer: ..., Audience: ..., JWKSURL: ...})` |
+| エンジン内部 | 計画のキャッシュ、同じエラーの要約（`extensions.affectedCount`）、null になると確定した行の子を取得しない |
+
 公開フィールドに必要な列（計算の入力を含む）だけを `SELECT` し、同じ条件の取得はエイリアスや位置をまたいでまとめる。
 I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1 にならない）。
 
@@ -41,9 +55,11 @@ I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1
 | `gqllite/gen`・`cmd/gqllite` | フィールド名定数のコード生成（`gqllite gen`） |
 | `playground/` | Vue 製 Playground のソース。ビルド結果は `gqllite/playground/dist` に入り、`go:embed` で同梱される |
 | `gqllite/scope` | テナントスコープの型。有効なスコープが無いと SQL を組み立てられない |
-| `gqllite/sqlrepo` | MySQL 8.0 向けの取得層（sqlx）。GraphQL を知らない。0 件の IN を発行しない、500 件ごとに分割、`ROW_NUMBER()` による親ごとのページング、Keyset カーソル。テスト用の `Memory` も同じ意味で動く |
+| `gqllite/sqlrepo` | MySQL 8.0・PostgreSQL 向けの取得層（sqlx。方言は実行前に書き換える）。GraphQL を知らない。0 件の IN を発行しない、500 件ごとに分割、`ROW_NUMBER()` による親ごとのページング、Keyset カーソル。テスト用の `Memory` も同じ意味で動く |
 | `gqllite/gqltest` | テスト補助: I/O の記録（`Record`）、`CheckIsolation`、`BatchContract` |
-| `example/carrier` | サンプル: 公開スキーマ、`domain`（純粋関数・標準ライブラリのみ）、`eta`（外部サービス）、`graph`（登録＝唯一の接着層）、`db`（DDL とシード） |
+| `gqllite/otelgqllite` | OpenTelemetry のトレース（本体は OpenTelemetry に依存しない） |
+| `gqllite/jwtauth` | JWT（HMAC・RSA・ECDSA・JWKS）を検証する `Authenticator` |
+| `example/carrier` | サンプル: 公開スキーマ、`domain`（純粋関数・標準ライブラリのみ）、`eta`・`licensing`・`weather`（外部サービス）、`graph`（登録＝唯一の接着層）、`db`（DDL とシード） |
 | `cmd/server` | サンプルサーバー |
 
 ## 動かし方
@@ -54,9 +70,12 @@ mysql gqllite < example/carrier/db/seed.sql
 GQLLITE_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC' go run ./cmd/server
 ```
 
+PostgreSQL なら `psql gqllite -f example/carrier/db/schema_postgres.sql -f example/carrier/db/seed.sql` で作り、`GQLLITE_PG_DSN='postgres://user:pass@127.0.0.1:5432/gqllite?sslmode=disable'` を渡す。
+
 ブラウザで http://localhost:8080/playground/ を開く（Vue 製。CDN を使わない）。Debug にチェックを入れて実行すると、発行した SQL・階層ごとの取得と Batch・時間が Debug タブに出る。起動時に、登録した列を `information_schema` と照合する（読み取りのみ。列が無ければ起動しない）。
-開発用の `HeaderAuthenticator` は `X-Tenant-ID` / `X-User-ID` / `X-Roles` ヘッダーを信用するので、本番では JWT 検証などの `Authenticator` に差し替えること。
-`GQLLITE_ENV=production` にすると Playground・introspection が無効になり、内部エラーはマスクされる。
+JWT の設定（`GQLLITE_JWT_ISSUER`・`GQLLITE_JWT_AUDIENCE`・`GQLLITE_JWT_JWKS_URL` または `GQLLITE_JWT_HMAC_SECRET`）が無ければ、開発用の `HeaderAuthenticator`（`X-Tenant-ID` / `X-User-ID` / `X-Roles` を信用する）を使う。
+`GQLLITE_ENV=production` にすると Playground・introspection・debug が無効になり、内部エラーはマスクされる。このときヘッダー認証のままでは起動しない。
+Persisted Query は `GQLLITE_PERSISTED=apq|trusted` と `GQLLITE_TRUSTED_DOCUMENTS=<JSON ファイル>`。
 
 ## テスト
 
@@ -64,9 +83,11 @@ GQLLITE_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC'
 go test -race ./...
 # MySQL 8.0 でも同じテストを実行する（DB の中身は example/carrier/db/*.sql で作り直される）
 GQLLITE_TEST_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC' go test -race ./...
+# PostgreSQL でも（example/carrier/db/schema_postgres.sql で作り直される）
+GQLLITE_TEST_PG_DSN='postgres://user:pass@127.0.0.1:5432/gqllite?sslmode=disable' go test -race ./...
 ```
 
-`example/carrier/graph` のテストは、`sqlrepo.Memory` と MySQL の両方で同じ結果になることと、MySQL で発行したすべての SQL に `` `tenant_id` = ? `` が入っていることを確かめる。CI（`.github/workflows/ci.yml`）は `mysql:8.0` のサービスコンテナで実行する。
+`example/carrier/graph` のテストは、`sqlrepo.Memory`・MySQL・PostgreSQL で同じ結果になることと、発行したすべての SQL にテナントの条件が入っていることを確かめる。CI（`.github/workflows/ci.yml`）は `mysql:8.0` と `postgres:16` のサービスコンテナで実行する。
 
 ## Playground の開発
 
