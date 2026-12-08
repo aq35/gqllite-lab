@@ -29,6 +29,8 @@ type Request struct {
 	Query         string         `json:"query"`
 	OperationName string         `json:"operationName"`
 	Variables     map[string]any `json:"variables"`
+	// Extensions はリクエストの拡張（persistedQuery など）。
+	Extensions map[string]any `json:"extensions,omitempty"`
 }
 
 // Response は GraphQL レスポンス。
@@ -142,6 +144,7 @@ type Engine struct {
 	log   *slog.Logger
 	cache *lru[docEntry]
 	plans *lru[*queryPlan]
+	apq   *lru[string] // APQ で登録されたクエリ（ハッシュ → 本文）
 	hooks Hooks
 }
 
@@ -172,7 +175,7 @@ func New(reg *Registry, store sqlrepo.Store, cfg Config, logger *slog.Logger) (*
 	if cfg.DebugEnabled {
 		logger.Warn("gqllite: debug output is enabled (SQL and internal errors are returned to permitted requests)", "debug_role", cfg.DebugRole)
 	}
-	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newLRU[docEntry](cfg.ASTCacheSize), plans: newLRU[*queryPlan](cfg.PlanCacheSize)}, nil
+	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newLRU[docEntry](cfg.ASTCacheSize), plans: newLRU[*queryPlan](cfg.PlanCacheSize), apq: newLRU[string](cfg.APQCacheSize)}, nil
 }
 
 // SetHooks は観測用フックを設定する。リクエストを処理し始める前に呼ぶこと。
@@ -206,6 +209,14 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 		ctx = sqlrepo.WithTrace(ctx, dbg.sql)
 		defer dbg.finish(resp)
 	}
+
+	// 0. Persisted Query（ハッシュ → 本文。許可リストの検査もここ）
+	query, perr := e.resolveQuery(req)
+	if perr != nil {
+		resp.Errors = []*Error{perr}
+		return resp
+	}
+	req.Query = query
 
 	// 1. パースと検証（結果はクエリ文字列単位でキャッシュ）
 	doc, gerrs, hit := e.load(req.Query)

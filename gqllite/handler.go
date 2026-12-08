@@ -123,7 +123,7 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		writeErrors(w, http.StatusBadRequest, NewError("BAD_REQUEST", "invalid JSON body"))
 		return
 	}
-	if strings.TrimSpace(req.Query) == "" {
+	if strings.TrimSpace(req.Query) == "" && !req.HasPersistedQuery() {
 		writeErrors(w, http.StatusBadRequest, NewError("BAD_REQUEST", "query is required"))
 		return
 	}

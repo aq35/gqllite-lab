@@ -60,6 +60,11 @@ func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)
 
 func itemEngine(t *testing.T, leak func(req gqllite.BatchRequest[string]) map[string]string) *gqllite.Engine {
 	t.Helper()
+	return itemEngineWith(t, gqllite.DevelopmentConfig(), leak)
+}
+
+func itemEngineWith(t *testing.T, cfg gqllite.Config, leak func(req gqllite.BatchRequest[string]) map[string]string) *gqllite.Engine {
+	t.Helper()
 	r, err := gqllite.NewRegistry(itemSDL)
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +97,7 @@ func itemEngine(t *testing.T, leak func(req gqllite.BatchRequest[string]) map[st
 	r.Query().Field("item", gqllite.Lookup(items, itemID, "id"))
 	r.Query().Field("items", gqllite.List(items, gqllite.OrderBy(itemID.Asc())))
 
-	eng, err := gqllite.New(r, sqlrepo.NewMemory(itemRows()), gqllite.DevelopmentConfig(), quiet())
+	eng, err := gqllite.New(r, sqlrepo.NewMemory(itemRows()), cfg, quiet())
 	if err != nil {
 		t.Fatal(err)
 	}

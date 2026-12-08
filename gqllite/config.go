@@ -27,6 +27,11 @@ type Config struct {
 	ASTCacheSize  int
 	PlanCacheSize int // 計画のキャッシュ（クエリ・operation・変数・主体のロールが同じなら再利用）。0 で無効
 
+	// Persisted Query（persisted.go）
+	PersistedQueries PersistedMode
+	APQCacheSize     int               // APQ で覚えるクエリの数
+	TrustedDocuments map[string]string // SHA-256（16 進）→ クエリ本文。PersistedTrusted では、これ以外のクエリを拒否する
+
 	// エラー
 	// SummarizeErrors は、同じエラー（コード・メッセージ・位置が同じ）が複数の path で起きたときに 1 件にまとめる。
 	// 最初の path を path に、ほかを extensions.affectedPaths（最大 MaxAffectedPaths 件）に入れ、件数を extensions.affectedCount に入れる。
@@ -65,6 +70,7 @@ func DefaultConfig() Config {
 		QueryTimeout:         10 * time.Second,
 		ASTCacheSize:         1000,
 		PlanCacheSize:        1000,
+		APQCacheSize:         1000,
 		SummarizeErrors:      true,
 		MaxAffectedPaths:     20,
 		MaxErrors:            100,
@@ -84,6 +90,7 @@ func DevelopmentConfig() Config {
 	c.PlaygroundEnabled = true
 	c.MaskInternalErrors = false
 	c.DebugEnabled = true
+	c.PersistedQueries = PersistedAPQ
 	c.PlaygroundHeaders = map[string]string{"X-Tenant-ID": "{{tenant}}", "X-User-ID": "{{user}}", "X-Roles": "{{roles}}"}
 	c.AllowedOrigins = []string{"http://localhost:3000", "http://localhost:5173"}
 	return c
@@ -111,10 +118,13 @@ func (c Config) Validate() error {
 	if c.QueryTimeout <= 0 {
 		return fmt.Errorf("gqllite: config QueryTimeout must be > 0")
 	}
-	for name, v := range map[string]int{"ASTCacheSize": c.ASTCacheSize, "PlanCacheSize": c.PlanCacheSize, "MaxErrors": c.MaxErrors, "MaxAffectedPaths": c.MaxAffectedPaths, "MaxCost": c.MaxCost} {
+	for name, v := range map[string]int{"ASTCacheSize": c.ASTCacheSize, "PlanCacheSize": c.PlanCacheSize, "MaxErrors": c.MaxErrors, "MaxAffectedPaths": c.MaxAffectedPaths, "MaxCost": c.MaxCost, "APQCacheSize": c.APQCacheSize} {
 		if v < 0 {
 			return fmt.Errorf("gqllite: config %s must be >= 0 (got %d)", name, v)
 		}
+	}
+	if err := validatePersisted(c); err != nil {
+		return err
 	}
 	// debug は SQL・内部エラーの詳細を返すので、内部エラーを隠す設定（本番）と組み合わせるのは設定ミスとみなす
 	if c.DebugEnabled && c.MaskInternalErrors && c.DebugRole == "" {

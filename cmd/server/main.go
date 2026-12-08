@@ -60,6 +60,21 @@ func run(logger *slog.Logger) error {
 		cfg = gqllite.DevelopmentConfig()
 		cfg.PlaygroundQuery = playgroundQuery
 	}
+	// Persisted Query: GQLLITE_PERSISTED=apq|trusted、GQLLITE_TRUSTED_DOCUMENTS=許可リストの JSON ファイル
+	if m := os.Getenv("GQLLITE_PERSISTED"); m != "" {
+		cfg.PersistedQueries = gqllite.PersistedMode(m)
+	}
+	if path := os.Getenv("GQLLITE_TRUSTED_DOCUMENTS"); path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		cfg.TrustedDocuments, err = gqllite.ParseTrustedDocuments(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
 
 	db, err := sqlx.Open("mysql", dsn)
 	if err != nil {
