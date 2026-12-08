@@ -56,6 +56,9 @@ type Pilot struct {
 	CarrierID int64   `db:"carrier_id"`
 	Name      string  `db:"name"`
 	License   *string `db:"license"`
+	// AssignedType は担当機の種類（"CARRIER" / "DRONE"）。AssignedID はその ID。
+	AssignedType *string `db:"assigned_type"`
+	AssignedID   *int64  `db:"assigned_id"`
 }
 
 // MinDispatchBattery は出動に必要なバッテリー残量（%）。

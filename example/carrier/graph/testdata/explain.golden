@@ -78,6 +78,8 @@ Pilot.name  [column]
     columns  pilots.name
 Pilot.license  [column]
     columns  pilots.license
+Pilot.assignedTo  [oneOf]  -> CARRIER=carriers | DRONE=drones
+    columns  pilots.assigned_id, pilots.assigned_type
 Pilot.licenseStatus  [loadEach]
     columns  pilots.license
     loaders  licensing.Status
@@ -108,6 +110,8 @@ drones.name                      Drone.name
 models.code                      Model.code
 models.max_payload_kg            Model.maxPayloadKg
 models.name                      Model.name
+pilots.assigned_id               Pilot.assignedTo
+pilots.assigned_type             Pilot.assignedTo
 pilots.id                        Pilot.id
 pilots.license                   Pilot.license, Pilot.licenseStatus
 pilots.name                      Pilot.name

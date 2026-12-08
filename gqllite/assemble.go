@@ -206,6 +206,40 @@ func (a *assembler) field(n *respNode, row *rowData, path []any) (any, bool) {
 			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: non-null field resolved to null", n.parent, n.name)})
 		}
 		return v, true
+	case respOneOf:
+		d := row.vals[n.rel.parentKey]
+		if d.err != nil {
+			return a.fail(n, path, d.err)
+		}
+		for _, b := range n.branches {
+			if !tagMatches(d, b.rel.tag) {
+				continue
+			}
+			state := a.st.states[b.set]
+			if state.err != nil {
+				return a.fail(n, path, state.err)
+			}
+			pk := row.vals[b.rel.parentKey]
+			if pk.err != nil {
+				return a.fail(n, path, pk.err)
+			}
+			k, present := plainKey(pk.v)
+			var child *rowData
+			if present {
+				child = state.byKey[sqlrepo.KeyString(k)]
+			}
+			if child == nil {
+				if nonNull(n.typ) {
+					return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: related %s row not found", n.parent, n.name, b.set.table.name)})
+				}
+				return nil, true
+			}
+			return a.objectOrFail(&respNode{key: n.key, typ: n.typ, locs: n.locs, children: b.children}, child, path)
+		}
+		if nonNull(n.typ) {
+			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: no OneOf variant for %v", n.parent, n.name, d.v)})
+		}
+		return nil, true
 	case respNested:
 		state := a.st.states[n.set]
 		if state.err != nil {

@@ -1002,3 +1002,29 @@ func TestSourceObjects(t *testing.T) {
 		t.Errorf("errors = %v", got)
 	}
 }
+
+func TestInterfaceOneOf(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		r := do(t, e, t1, `{ carriers(first: 10, orderBy: OLDEST) { nodes { pilots { name assignedTo {
+			__typename id name
+			... on Carrier { status }
+			... on Drone { battery }
+		} } } } }`)
+		noErrors(t, r)
+		eq(t, "carrier 1", r.At("carriers", "nodes", 0, "pilots"), []any{
+			map[string]any{"name": "Pilot A1", "assignedTo": map[string]any{"__typename": "Carrier", "id": "2", "name": "Bravo", "status": "MAINTENANCE"}},
+			map[string]any{"name": "Pilot A2", "assignedTo": map[string]any{"__typename": "Drone", "id": "12", "name": "A-2", "battery": 50.0}},
+		})
+		eq(t, "unassigned", r.At("carriers", "nodes", 1, "pilots", 0, "assignedTo"), nil)
+		// carriers・pilots・分岐ごとに 1 回（carriers と drones）
+		if n := e.rec.FetchCount("", ""); n != 4 {
+			t.Errorf("fetches = %d, want 4", n)
+		}
+
+		// 別テナントの行は引かれない（t2 のパイロットは t2 のドローン）
+		r = do(t, e, t2, `{ carriers { nodes { pilots { assignedTo { __typename name } } } } }`)
+		noErrors(t, r)
+		eq(t, "t2", r.At("carriers", "nodes", 0, "pilots", 0, "assignedTo"), map[string]any{"__typename": "Drone", "name": "X-1"})
+	})
+}

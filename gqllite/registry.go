@@ -207,6 +207,7 @@ const (
 	relBelongsTo relKind = iota + 1
 	relHasMany
 	relNested // 親の値（Go の値）を BindSource のオブジェクトとして書く
+	relOneOf  // 判別値で参照先のテーブル（型）を選ぶ（Union / Interface）
 )
 
 type nestedMode int
@@ -229,12 +230,20 @@ type relation struct {
 	mode      nestedMode
 	childType reflect.Type // T
 	obj       *objectDef   // 起動時に childType から決める
+
+	// relOneOf（parentKey は判別値）と、その各分岐（relBelongsTo）
+	variants []*relation
+	discr    *node  // 分岐: 判別値
+	tag      string // 分岐: この分岐を選ぶ判別値（KeyString で正規化）
 }
 
 // childObject はリレーションの子のオブジェクト型。
 func (rel *relation) childObject() *objectDef {
-	if rel.kind == relNested {
+	switch rel.kind {
+	case relNested:
 		return rel.obj
+	case relOneOf:
+		return nil // 分岐ごとに異なる
 	}
 	return rel.child.object
 }
@@ -272,6 +281,46 @@ func NestedOpt[P, T any](v Value[P, Maybe[T]]) Bindable[P] {
 // NestedList は親の値 v（[]T）を、BindSource のオブジェクトのリストとして書く。
 func NestedList[P, T any](v Value[P, []T]) Bindable[P] {
 	return relBinding[P]{&relation{kind: relNested, mode: nestedList, parentKey: v.valueNode(), childType: typeOf[T]()}}
+}
+
+// Variant は OneOf の分岐 1 つ。When / WhenOpt で作る。
+type Variant[T any] struct {
+	tag any
+	rel *relation
+}
+
+// When は「判別値が tag なら、親の値 fk で子テーブルの列 key を引く」分岐を作る。
+// tag は判別値と同じ値（ポインタの判別値なら、指す先の値）で書く。
+func When[T, C any, K comparable](tag any, fk Value[T, K], child *Table[C], key Column[C, K]) Variant[T] {
+	return Variant[T]{tag: tag, rel: &relation{kind: relBelongsTo, parentKey: fk.valueNode(), child: child.d, childKey: key.n}}
+}
+
+// WhenOpt は When の外部キーが NULL になりうる版。NULL なら null になる。
+func WhenOpt[T, C any, K comparable](tag any, fk Value[T, *K], child *Table[C], key Column[C, K]) Variant[T] {
+	return Variant[T]{tag: tag, rel: &relation{kind: relBelongsTo, optional: true, parentKey: fk.valueNode(), child: child.d, childKey: key.n}}
+}
+
+// OneOf は判別値 discr によって参照先のテーブル（GraphQL の型）が変わるリレーション。Union と Interface のフィールドに使う。
+//
+//	// pilots.assigned_type が "CARRIER" なら carriers、"DRONE" なら drones を assigned_id で引く
+//	p.Field("assignedTo", gqllite.OneOf(assignedType,
+//	    gqllite.WhenOpt("CARRIER", assignedID, carriers, carrierID),
+//	    gqllite.WhenOpt("DRONE", assignedID, drones, droneID)))   // assignedTo: Machine（Carrier と Drone が実装する Interface）
+//
+// どの分岐にも当てはまらない行は null（Non-Null のフィールドなら内部エラー）。分岐ごとに 1 回の取得にまとまる。
+// 各分岐の型は、フィールドの型（Union のメンバー・Interface の実装）でなければならない（起動時に検証）。
+func OneOf[T, D any](discr Value[T, D], variants ...Variant[T]) Bindable[T] {
+	rel := &relation{kind: relOneOf, parentKey: discr.valueNode()}
+	for _, v := range variants {
+		v.rel.discr = rel.parentKey
+		k, ok := plainKey(v.tag)
+		if !ok {
+			panic("gqllite: OneOf: a variant tag must not be nil")
+		}
+		v.rel.tag = sqlrepo.KeyString(k)
+		rel.variants = append(rel.variants, v.rel)
+	}
+	return relBinding[T]{rel}
 }
 
 // ListOption は一覧（Connection・リスト）の設定。
@@ -601,6 +650,10 @@ func (r *Registry) validate() error {
 				}
 				continue
 			}
+			if rel.kind == relOneOf {
+				r.checkOneOf(where, f, rel, visit, tableObject, add)
+				continue
+			}
 			visit(rel.childKey, nil)
 			if rel.parentKey.hasArg {
 				add("gqllite: %s: relation keys cannot depend on arguments", where)
@@ -712,6 +765,46 @@ func (r *Registry) checkArgs(where string, f *ast.FieldDefinition, v *node, add 
 	for _, a := range f.Arguments {
 		if !used[a.Name] {
 			add("gqllite: %s: argument %s is not used by the binding (use gqllite.Arg)", where, a.Name)
+		}
+	}
+}
+
+// checkOneOf は OneOf のフィールドを検証する。
+func (r *Registry) checkOneOf(where string, f *ast.FieldDefinition, rel *relation, visit func(*node, []string), tableObject func(*tableDef) string, add func(string, ...any)) {
+	def := r.schema.Types[f.Type.Name()]
+	if f.Type.Elem != nil || def == nil || (def.Kind != ast.Union && def.Kind != ast.Interface) {
+		add("gqllite: %s: OneOf must return a union or an interface (not a list)", where)
+		return
+	}
+	if len(f.Arguments) > 0 {
+		add("gqllite: %s: arguments on OneOf are not supported", where)
+	}
+	if len(rel.variants) == 0 {
+		add("gqllite: %s: OneOf has no variants", where)
+	}
+	if rel.parentKey.hasArg {
+		add("gqllite: %s: relation keys cannot depend on arguments", where)
+	}
+	possible := map[string]bool{}
+	for _, t := range r.schema.GetPossibleTypes(def) {
+		possible[t.Name] = true
+	}
+	tags := map[string]bool{}
+	for _, v := range rel.variants {
+		visit(v.parentKey, nil)
+		visit(v.childKey, nil)
+		if v.parentKey.hasArg {
+			add("gqllite: %s: relation keys cannot depend on arguments", where)
+		}
+		if tags[v.tag] {
+			add("gqllite: %s: OneOf has two variants for %q", where, v.tag)
+		}
+		tags[v.tag] = true
+		if v.childKey.owner != v.child.goType {
+			add("gqllite: %s: key column %s does not belong to table %s", where, v.childKey, v.child.name)
+		}
+		if obj := tableObject(v.child); obj != "" && !possible[obj] {
+			add("gqllite: %s: variant %q returns %s, which is not a possible type of %s", where, v.tag, obj, def.Name)
 		}
 	}
 }

@@ -36,7 +36,13 @@ enum CarrierStatus {
   RETIRED
 }
 
-type Carrier {
+"機体（キャリアとドローンが実装する）"
+interface Machine {
+  id: ID!
+  name: String!
+}
+
+type Carrier implements Machine {
   id: ID!
   name: String!
   "表示名（名前とコード）"
@@ -83,7 +89,7 @@ type WeatherAlert {
   message: String!
 }
 
-type Drone {
+type Drone implements Machine {
   id: ID!
   name: String!
   battery: Int!
@@ -107,6 +113,8 @@ type Pilot {
   license: String
   "免許の状態（照会サービスに 1 件ずつ問い合わせる）。免許が無い・照会できない場合は null"
   licenseStatus: String
+  "担当している機体（キャリアかドローン）。未割り当てなら null"
+  assignedTo: Machine
 }
 
 type CarrierConnection {

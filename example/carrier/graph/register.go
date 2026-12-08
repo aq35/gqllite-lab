@@ -44,6 +44,8 @@ var (
 	pilotCarrierID = gqllite.Col(func(p *domain.Pilot) *int64 { return &p.CarrierID })
 	pilotName      = gqllite.Col(func(p *domain.Pilot) *string { return &p.Name })
 	pilotLicense   = gqllite.Col(func(p *domain.Pilot) **string { return &p.License })
+	pilotAsgType   = gqllite.Col(func(p *domain.Pilot) **string { return &p.AssignedType })
+	pilotAsgID     = gqllite.Col(func(p *domain.Pilot) **int64 { return &p.AssignedID })
 )
 
 // ETATimeout は ETA サービス呼び出しの期限。
@@ -162,6 +164,9 @@ func Register(r *gqllite.Registry, svc Services) {
 	p.Field(schema.Pilot.ID, pilotID)
 	p.Field(schema.Pilot.Name, pilotName)
 	p.Field(schema.Pilot.License, pilotLicense)
+	p.Field(schema.Pilot.AssignedTo, gqllite.OneOf(pilotAsgType,
+		gqllite.WhenOpt("CARRIER", pilotAsgID, carriers, carrierID),
+		gqllite.WhenOpt("DRONE", pilotAsgID, drones, droneID)))
 	// 一括照会の API が無いので LoadEach（免許番号ごとに 1 回。N+1 防止の保証範囲外であることを承知で使う）
 	licenseNo := gqllite.Derive1(pilotLicense, func(l *string) string {
 		if l == nil {

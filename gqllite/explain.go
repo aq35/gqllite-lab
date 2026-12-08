@@ -144,6 +144,20 @@ func (e *Engine) Explain() *Explanation {
 			} else {
 				rel := fd.rel
 				switch rel.kind {
+				case relOneOf:
+					var targets []string
+					roots := []*node{rel.parentKey}
+					for _, v := range rel.variants {
+						targets = append(targets, v.tag+"="+v.child.name)
+						roots = append(roots, v.parentKey)
+					}
+					fe.Kind, fe.Target = "oneOf", strings.Join(targets, " | ")
+					collect(&fe, roots...)
+					for _, l := range fe.Loaders {
+						ex.Warnings = append(ex.Warnings, fmt.Sprintf("%s.%s uses LoadEach %s (called once per key; outside the N+1 guarantee)", tn, fname, l))
+					}
+					ex.Fields = append(ex.Fields, fe)
+					continue
 				case relNested:
 					fe.Kind, fe.Target = "nested", "source:"+rel.childType.String()
 				case relHasMany:

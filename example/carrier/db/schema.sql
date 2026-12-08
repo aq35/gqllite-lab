@@ -45,5 +45,7 @@ CREATE TABLE pilots (
   carrier_id BIGINT       NOT NULL,
   name       VARCHAR(255) NOT NULL,
   license    VARCHAR(64)  NULL,
+  assigned_type VARCHAR(16) NULL,
+  assigned_id   BIGINT      NULL,
   KEY idx_pilots_tenant_carrier (tenant_id, carrier_id, id)
 );

@@ -29,8 +29,9 @@ func Rows() map[string][]map[string]any {
 	drone := func(id int64, tenant string, carrierID int64, name string, battery int64, created string) map[string]any {
 		return map[string]any{"id": id, "tenant_id": tenant, "carrier_id": carrierID, "name": name, "battery": battery, "created_at": ts(created)}
 	}
-	pilot := func(id int64, tenant string, carrierID int64, name string, license any) map[string]any {
-		return map[string]any{"id": id, "tenant_id": tenant, "carrier_id": carrierID, "name": name, "license": license}
+	pilot := func(id int64, tenant string, carrierID int64, name string, license, assignedType, assignedID any) map[string]any {
+		return map[string]any{"id": id, "tenant_id": tenant, "carrier_id": carrierID, "name": name, "license": license,
+			"assigned_type": assignedType, "assigned_id": assignedID}
 	}
 	return map[string][]map[string]any{
 		"carriers": {
@@ -53,10 +54,10 @@ func Rows() map[string][]map[string]any {
 			drone(41, "t2", 4, "X-1", 30, "2026-02-01 00:00:00"),
 		},
 		"pilots": {
-			pilot(101, "t1", 1, "Pilot A1", "L-001"),
-			pilot(102, "t1", 1, "Pilot A2", nil),
-			pilot(201, "t1", 2, "Pilot B1", "L-201"),
-			pilot(401, "t2", 4, "Pilot X1", "L-401"),
+			pilot(101, "t1", 1, "Pilot A1", "L-001", "CARRIER", int64(2)),
+			pilot(102, "t1", 1, "Pilot A2", nil, "DRONE", int64(12)),
+			pilot(201, "t1", 2, "Pilot B1", "L-201", nil, nil),
+			pilot(401, "t2", 4, "Pilot X1", "L-401", "DRONE", int64(41)),
 		},
 	}
 }

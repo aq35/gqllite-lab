@@ -20,8 +20,8 @@ INSERT INTO drones (id, tenant_id, carrier_id, name, battery, created_at) VALUES
   (32, 't1', 3, 'C-2', 40, '2026-02-01 00:00:00.000000'),
   (41, 't2', 4, 'X-1', 30, '2026-02-01 00:00:00.000000');
 
-INSERT INTO pilots (id, tenant_id, carrier_id, name, license) VALUES
-  (101, 't1', 1, 'Pilot A1', 'L-001'),
-  (102, 't1', 1, 'Pilot A2', NULL),
-  (201, 't1', 2, 'Pilot B1', 'L-201'),
-  (401, 't2', 4, 'Pilot X1', 'L-401');
+INSERT INTO pilots (id, tenant_id, carrier_id, name, license, assigned_type, assigned_id) VALUES
+  (101, 't1', 1, 'Pilot A1', 'L-001', 'CARRIER', 2),
+  (102, 't1', 1, 'Pilot A2', NULL, 'DRONE', 12),
+  (201, 't1', 2, 'Pilot B1', 'L-201', NULL, NULL),
+  (401, 't2', 4, 'Pilot X1', 'L-401', 'DRONE', 41);

@@ -145,11 +145,13 @@ var Pilot = struct {
 	Name          string
 	License       string
 	LicenseStatus string
+	AssignedTo    string
 }{
 	ID:            "id",
 	Name:          "name",
 	License:       "license",
 	LicenseStatus: "licenseStatus",
+	AssignedTo:    "assignedTo",
 }
 
 // Query は Query のフィールド名。

@@ -130,6 +130,7 @@ const (
 	respList       // HasMany（リスト）
 	respConnection // HasMany / List（Connection）
 	respNested     // Nested / NestedOpt / NestedList
+	respOneOf      // OneOf（Union / Interface）
 
 	// Connection の内部
 	respEdges
@@ -153,9 +154,17 @@ type respNode struct {
 	set      *objectSet // 子オブジェクトの集合（オブジェクトを返すフィールド）
 	children []*respNode
 	denied   *Error
+	branches []*oneOfBranch // respOneOf
 	ast      []*ast.Field
 	args     map[string]any
 	locs     []Location
+}
+
+// oneOfBranch は OneOf の分岐 1 つ分の計画。
+type oneOfBranch struct {
+	rel      *relation
+	set      *objectSet
+	children []*respNode
 }
 
 type queryPlan struct {
@@ -450,6 +459,10 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 			n.kind = respTypename
 			continue
 		}
+		// Interface 経由で選択したフィールドも、型（Null 許容性）は実際のオブジェクト型の定義に従う
+		if fdef := def.Fields.ForName(f0.Name); fdef != nil {
+			n.typ = fdef.Type
+		}
 		if err := p.enter(depth, g); err != nil {
 			return nil, err
 		}
@@ -483,6 +496,20 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		set.require(rel.parentKey)
 		childObj := rel.childObject()
 		switch {
+		case rel.kind == relOneOf:
+			n.kind = respOneOf
+			for _, v := range rel.variants {
+				set.require(v.parentKey)
+				child := p.getSet(setKey{origin: originRelation, src: v, parent: set.id}, v.child.object, func(s *objectSet) {
+					s.level, s.parent, s.rel = set.level+1, set, v
+					s.addCol(v.childKey.column)
+				})
+				children, err := p.object(child, childSets(g), depth+1)
+				if err != nil {
+					return nil, err
+				}
+				n.branches = append(n.branches, &oneOfBranch{rel: v, set: child, children: children})
+			}
 		case rel.kind == relNested:
 			child := p.getSet(setKey{origin: originNested, src: rel, parent: set.id}, childObj, func(s *objectSet) {
 				s.level, s.parent, s.rel = set.level+1, set, rel

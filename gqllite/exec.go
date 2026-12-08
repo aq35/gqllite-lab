@@ -394,7 +394,7 @@ func nullsObject(pos []*respNode, r *rowData) bool {
 		switch n.kind {
 		case respValue:
 			v = n.value
-		case respBelongsTo, respList, respConnection, respNested:
+		case respBelongsTo, respList, respConnection, respNested, respOneOf:
 			v = n.rel.parentKey
 		default:
 			continue
@@ -495,7 +495,7 @@ func (st *execState) fetchLevel(level []*objectSet) {
 				state.err = ps.err
 				continue
 			}
-			state.keys = parentKeys(ps, s.rel.parentKey)
+			state.keys = parentKeys(ps, s.rel)
 			col = s.rel.childKey.column
 			switch {
 			case s.rel.kind == relBelongsTo:
@@ -594,12 +594,16 @@ func (st *execState) nested(s *objectSet, state *setState) {
 	}
 }
 
-// parentKeys は親の行ごとのキーの値（重複なし・nil を除く）を返す。
-func parentKeys(ps *setState, n *node) []any {
+// parentKeys は親の行ごとのキーの値（重複なし・nil を除く）を返す。OneOf の分岐なら、判別値が一致する行だけ。
+func parentKeys(ps *setState, rel *relation) []any {
 	var keys []any
 	seen := map[string]bool{}
+	n := rel.parentKey
 	for _, r := range ps.rows {
 		if r.dead {
+			continue
+		}
+		if rel.discr != nil && !tagMatches(r.vals[rel.discr], rel.tag) {
 			continue
 		}
 		res := r.vals[n]
@@ -617,6 +621,15 @@ func parentKeys(ps *setState, n *node) []any {
 		}
 	}
 	return keys
+}
+
+// tagMatches は判別値の結果が tag と一致するか。
+func tagMatches(res result, tag string) bool {
+	if res.err != nil {
+		return false
+	}
+	k, ok := plainKey(res.v)
+	return ok && sqlrepo.KeyString(k) == tag
 }
 
 // plainKey はキーの値をドライバが受け付ける基本型（string・int64・uint64・float64・bool・time.Time）にそろえる。

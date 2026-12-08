@@ -501,3 +501,38 @@ type Other { x: Int }
 		}
 	}
 }
+
+func TestOneOfValidation(t *testing.T) {
+	sdl := `
+type Query { item(id: ID!): Item }
+union Thing = Item | Meta
+type Item { id: ID! a: Thing b: Other c: [Thing] }
+type Meta { tag: String! }
+type Other { x: Int }
+`
+	r, err := gqllite.NewRegistry(sdl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := gqllite.NewTable(r, "items", itemID, itemTenant)
+	kind := gqllite.Derive1(itemID, func(int64) string { return "" })
+	o := gqllite.Bind(r, "Item", items)
+	o.Field("id", itemID)
+	o.Field("a", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID), gqllite.When("X", itemID, items, itemID))) // 判別値の重複
+	o.Field("b", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID)))                                             // Union ではない
+	o.Field("c", gqllite.OneOf(kind, gqllite.When("X", itemID, items, itemID)))                                             // リスト
+	r.Query().Field("item", gqllite.Lookup(items, itemID, "id"))
+	_, err = gqllite.New(r, sqlrepo.NewMemory(nil), gqllite.DefaultConfig(), quiet())
+	if err == nil {
+		t.Fatal("expected errors")
+	}
+	for _, want := range []string{
+		`Item.a: OneOf has two variants for "X"`,
+		"Item.b: OneOf must return a union or an interface",
+		"Item.c: OneOf must return a union or an interface",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%s", want, err)
+		}
+	}
+}
