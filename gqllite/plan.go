@@ -174,6 +174,8 @@ type queryPlan struct {
 	depth   int
 	aliases int
 	vars    map[string]any
+	cost    int64
+	rows    map[*objectSet]int64 // 集合ごとの推定行数
 }
 
 // ==== 計画の組み立て ====
@@ -220,6 +222,12 @@ func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[
 			plan.levels = append(plan.levels, nil)
 		}
 		plan.levels[s.level-1] = append(plan.levels[s.level-1], s)
+	}
+	plan.cost, plan.rows = estimateCost(plan, cfg)
+	if cfg.MaxCost > 0 && plan.cost > int64(cfg.MaxCost) {
+		e := NewError(CodeQueryTooCostly, "query cost %d exceeds the limit %d (reduce first or nesting)", plan.cost, cfg.MaxCost)
+		e.Extensions["cost"], e.Extensions["maxCost"] = plan.cost, cfg.MaxCost
+		return nil, e
 	}
 	return plan, nil
 }

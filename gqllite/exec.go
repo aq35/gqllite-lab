@@ -53,6 +53,7 @@ type Stats struct {
 	CacheHit   bool
 	PlanCached bool // 計画をキャッシュから再利用した
 	PrunedRows int  // Non-Null の失敗で null になると確定したため、子を取得しなかった行の数
+	Cost       int64 // 計画から見積もったコスト（Config.MaxCost と比べる値）
 }
 
 // MarshalJSON は仕様どおりの形（data → errors の順）で書き出す。
@@ -247,6 +248,7 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 	dbg.mark("plan")
 	dbg.plan(plan)
 	resp.Stats.Depth, resp.Stats.Aliases, resp.Stats.Levels = plan.depth, plan.aliases, len(plan.levels)
+	resp.Stats.Cost = plan.cost
 
 	// 5. 実行（階層 × 段）
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.QueryTimeout)

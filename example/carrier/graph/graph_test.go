@@ -1028,3 +1028,34 @@ func TestInterfaceOneOf(t *testing.T) {
 		eq(t, "t2", r.At("carriers", "nodes", 0, "pilots", 0, "assignedTo"), map[string]any{"__typename": "Drone", "name": "X-1"})
 	})
 }
+
+func TestCostAnalysis(t *testing.T) {
+	q := gqllite.Request{Query: `{ carriers(first: 10) { nodes { name drones(first: 5) { nodes { name } } pilots { name } } } }`}
+	// carriers 1+10、drones 1+10×5、pilots 1+10×10（リストの推定 10 件）
+	const want = 11 + 51 + 101
+	e := newEnv(t, memoryBackend())
+	res := e.eng.Execute(context.Background(), t1, q)
+	if len(res.Errors) > 0 || res.Stats.Cost != want {
+		t.Fatalf("cost = %d, errors = %v", res.Stats.Cost, res.Errors)
+	}
+
+	// 上限を超えれば I/O の前に拒否する
+	cfg := gqllite.DevelopmentConfig()
+	cfg.MaxCost = want - 1
+	e = newEnvWith(t, memoryBackend(), cfg, fixture.ETA())
+	res = e.eng.Execute(context.Background(), t1, q)
+	if len(res.Errors) != 1 || res.Errors[0].Code() != gqllite.CodeQueryTooCostly || res.HasData {
+		t.Fatalf("errors = %v", res.Errors)
+	}
+	if got := res.Errors[0].Extensions["cost"]; got != int64(want) {
+		t.Errorf("extensions.cost = %v", got)
+	}
+	if n := e.rec.FetchCount("", ""); n != 0 {
+		t.Errorf("fetches = %d, want 0", n)
+	}
+	// first を減らせば通る
+	res = e.eng.Execute(context.Background(), t1, gqllite.Request{Query: `{ carriers(first: 2) { nodes { name } } }`})
+	if len(res.Errors) > 0 || res.Stats.Cost != 3 {
+		t.Errorf("cost = %d, errors = %v", res.Stats.Cost, res.Errors)
+	}
+}

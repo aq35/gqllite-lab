@@ -34,6 +34,7 @@ type playgroundLimits struct {
 	MaxDepth    int `json:"maxDepth"`
 	MaxAliases  int `json:"maxAliases"`
 	MaxPageSize int `json:"maxPageSize"`
+	MaxCost     int `json:"maxCost"`
 }
 
 func (h *Handler) mountPlayground() {
@@ -75,7 +76,7 @@ func (h *Handler) servePlaygroundConfig(w http.ResponseWriter, _ *http.Request) 
 		DebugAvailable: h.cfg.DebugEnabled,
 		Introspection:  h.cfg.IntrospectionEnabled,
 		Version:        Version,
-		Limits:         playgroundLimits{h.cfg.MaxDepth, h.cfg.MaxAliases, h.cfg.MaxPageSize},
+		Limits:         playgroundLimits{h.cfg.MaxDepth, h.cfg.MaxAliases, h.cfg.MaxPageSize, h.cfg.MaxCost},
 		DefaultHeaders: headers,
 		DefaultQuery:   query,
 	})

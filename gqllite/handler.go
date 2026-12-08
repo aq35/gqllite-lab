@@ -157,6 +157,7 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		"depth", resp.Stats.Depth,
 		"aliases", resp.Stats.Aliases,
 		"levels", resp.Stats.Levels,
+		"cost", resp.Stats.Cost,
 		"sql_count", resp.Stats.Fetches,
 		"batch_calls", resp.Stats.BatchCalls,
 		"cache_hit", resp.Stats.CacheHit,

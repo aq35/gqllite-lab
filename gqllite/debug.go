@@ -15,6 +15,7 @@ type Debug struct {
 	TimingMs map[string]float64 `json:"timingMs"` // parse / plan / execute / assemble / total
 	Depth    int                `json:"depth"`
 	Aliases  int                `json:"aliases"`
+	Cost     int64              `json:"cost"`
 	Sets     []DebugSet         `json:"sets"`
 	Levels   []DebugLevel       `json:"levels"`
 	SQL      []DebugSQL         `json:"sql"`
@@ -31,6 +32,7 @@ type DebugSet struct {
 	Columns []string `json:"columns"`
 	Values  []string `json:"values"` // 評価する値（列・計算・Batch）を段の順に
 	Page    string   `json:"page,omitempty"`
+	EstRows int64    `json:"estRows"` // コスト分析の推定行数
 }
 
 // DebugLevel は階層 1 つ分の実行記録。
@@ -120,10 +122,10 @@ func (d *debugCollector) plan(p *queryPlan) {
 	if d == nil {
 		return
 	}
-	d.out.Depth, d.out.Aliases = p.depth, p.aliases
+	d.out.Depth, d.out.Aliases, d.out.Cost = p.depth, p.aliases, p.cost
 	origins := map[originKind]string{originLookup: "lookup", originList: "list", originRelation: "relation", originNested: "nested"}
 	for _, s := range p.sets {
-		ds := DebugSet{ID: s.id, Level: s.level, Type: s.obj.gqlName, Origin: origins[s.origin], Columns: s.cols}
+		ds := DebugSet{ID: s.id, Level: s.level, Type: s.obj.gqlName, Origin: origins[s.origin], Columns: s.cols, EstRows: p.rows[s]}
 		if s.table != nil {
 			ds.Table = s.table.name
 		}

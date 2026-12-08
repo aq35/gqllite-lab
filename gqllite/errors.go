@@ -18,6 +18,7 @@ const (
 	CodeBadUserInput         = "BAD_USER_INPUT"
 	CodeQueryTooDeep         = "QUERY_TOO_DEEP"
 	CodeTooManyAliases       = "TOO_MANY_ALIASES"
+	CodeQueryTooCostly       = "QUERY_TOO_COSTLY"
 	CodeIntrospectionOff     = "INTROSPECTION_DISABLED"
 	CodeUnauthenticated      = "UNAUTHENTICATED"
 	CodeForbidden            = "FORBIDDEN"
