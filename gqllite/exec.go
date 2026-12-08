@@ -136,6 +136,11 @@ func New(reg *Registry, store sqlrepo.Store, cfg Config, logger *slog.Logger) (*
 	if logger == nil {
 		logger = slog.Default()
 	}
+	for _, t := range reg.tables {
+		if t.unscoped != "" {
+			logger.Warn("gqllite: unscoped table (no tenant predicate)", "table", t.name, "reason", t.unscoped)
+		}
+	}
 	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newDocCache(cfg.ASTCacheSize)}, nil
 }
 

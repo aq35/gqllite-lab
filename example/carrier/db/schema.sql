@@ -4,6 +4,14 @@
 DROP TABLE IF EXISTS pilots;
 DROP TABLE IF EXISTS drones;
 DROP TABLE IF EXISTS carriers;
+DROP TABLE IF EXISTS models;
+
+-- 機種マスタ：全テナント共通（tenant_id を持たない。gqllite では NewUnscopedTable で登録する）
+CREATE TABLE models (
+  code           VARCHAR(32)  NOT NULL PRIMARY KEY,
+  name           VARCHAR(255) NOT NULL,
+  max_payload_kg DOUBLE       NOT NULL
+);
 
 CREATE TABLE carriers (
   id                   BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -15,6 +23,7 @@ CREATE TABLE carriers (
   lat                  DOUBLE       NOT NULL,
   lng                  DOUBLE       NOT NULL,
   created_at           DATETIME(6)  NOT NULL,
+  model_code           VARCHAR(32)  NOT NULL,
   mounted_drone_id     BIGINT       NULL,
   internal_secret_code VARCHAR(64)  NULL,
   KEY idx_carriers_tenant_created (tenant_id, created_at, id)

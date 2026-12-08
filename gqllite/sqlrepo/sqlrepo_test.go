@@ -154,3 +154,29 @@ func TestKeyString(t *testing.T) {
 		}
 	}
 }
+
+func TestUnscopedTable(t *testing.T) {
+	if _, err := NewUnscopedTable("models", "code", " ", []string{"code"}); err == nil {
+		t.Error("unscoped table without a reason accepted")
+	}
+	tbl, err := NewUnscopedTable("models", "code", "shared master", []string{"code", "name"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.Spec(scope.Tenant{}, []string{"code"}); !errors.Is(err, scope.ErrNoScope) {
+		t.Errorf("unscoped tables still need an authenticated scope: %v", err)
+	}
+	q, _ := tbl.Spec(t1(t), []string{"code", "name"})
+	sts, err := q.WhereIn("code", []any{"M1"}).SelectStatements(500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "SELECT `code`, `name` FROM `models` WHERE `code` IN (?)"; sts[0].SQL != want || len(sts[0].Args) != 1 {
+		t.Errorf("SQL = %s %v", sts[0].SQL, sts[0].Args)
+	}
+	q, _ = tbl.Spec(t1(t), []string{"code"})
+	st, _ := q.CountStatement()
+	if st.SQL != "SELECT COUNT(*) AS `__count` FROM `models`" || len(st.Args) != 0 {
+		t.Errorf("count = %s", st.SQL)
+	}
+}

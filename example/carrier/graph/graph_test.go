@@ -141,6 +141,9 @@ func (e *env) checkTenantPredicate(t *testing.T) {
 	e.sql.mu.Lock()
 	defer e.sql.mu.Unlock()
 	for _, st := range e.sql.sts {
+		if strings.Contains(st.SQL, "FROM `models`") {
+			continue // 共有マスタ（NewUnscopedTable）だけはテナント条件が無い
+		}
 		if !strings.Contains(st.SQL, "`tenant_id` = ?") {
 			t.Errorf("SQL without tenant predicate: %s", st.SQL)
 		}
@@ -210,6 +213,17 @@ func equalJSON(a, b any) bool {
 		}
 		for i := range x {
 			if !equalJSON(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k := range x {
+			if !equalJSON(x[k], y[k]) {
 				return false
 			}
 		}
@@ -622,4 +636,30 @@ func TestVerifyDatabaseMySQL(t *testing.T) {
 	if err != nil || len(w) != 0 {
 		t.Errorf("warnings = %v, err = %v", w, err)
 	}
+}
+
+func TestUnscopedMaster(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		q := `{ carriers { nodes { name model { code name maxPayloadKg } } } }`
+		r := do(t, e, t1, q)
+		noErrors(t, r)
+		eq(t, "models", names(r.At("carriers", "nodes"), "model"), []any{
+			map[string]any{"code": "M1", "name": "Heavy Lifter", "maxPayloadKg": 25.5},
+			map[string]any{"code": "M2", "name": "Scout", "maxPayloadKg": 3.0},
+			map[string]any{"code": "M1", "name": "Heavy Lifter", "maxPayloadKg": 25.5},
+		})
+		if n := e.rec.FetchCount("fetch", "models"); n != 1 {
+			t.Errorf("models fetches = %d", n)
+		}
+		// 別テナントからも同じマスタが見える
+		r = do(t, e, t2, q)
+		noErrors(t, r)
+		eq(t, "t2 model", r.At("carriers", "nodes", 0, "model", "name"), "Scout")
+		// それでも認証（スコープ）は必要
+		r = do(t, e, nil, `{ carrier(id: "1") { model { name } } }`)
+		if got := codes(r); len(got) != 1 || got[0] != "UNAUTHENTICATED@carrier" {
+			t.Errorf("errors = %v", got)
+		}
+	})
 }

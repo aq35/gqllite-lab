@@ -1,11 +1,15 @@
 -- テナント t1: キャリア 3 件、t2: キャリア 1 件（テナント分離の確認用）。
 -- example/carrier/fixture の Rows() と同じ内容。
 
-INSERT INTO carriers (id, tenant_id, name, code, status, battery_pct, lat, lng, created_at, mounted_drone_id, internal_secret_code) VALUES
-  (1, 't1', 'Alpha',   'AL-1', 'ACTIVE',      85, 35.68, 139.76, '2026-01-01 00:00:00.000000', 11,   'SECRET-A'),
-  (2, 't1', 'Bravo',   'BR-2', 'MAINTENANCE', 90, 35.69, 139.70, '2026-01-02 00:00:00.000000', NULL, 'SECRET-B'),
-  (3, 't1', 'Charlie', 'CH-3', 'ACTIVE',      25, 35.66, 139.73, '2026-01-02 00:00:00.000000', 31,   NULL),
-  (4, 't2', 'Other',   'OT-4', 'ACTIVE',      99, 34.69, 135.50, '2026-01-03 00:00:00.000000', 41,   'SECRET-X');
+INSERT INTO models (code, name, max_payload_kg) VALUES
+  ('M1', 'Heavy Lifter', 25.5),
+  ('M2', 'Scout', 3.0);
+
+INSERT INTO carriers (id, tenant_id, name, code, status, battery_pct, lat, lng, created_at, model_code, mounted_drone_id, internal_secret_code) VALUES
+  (1, 't1', 'Alpha',   'AL-1', 'ACTIVE',      85, 35.68, 139.76, '2026-01-01 00:00:00.000000', 'M1', 11,   'SECRET-A'),
+  (2, 't1', 'Bravo',   'BR-2', 'MAINTENANCE', 90, 35.69, 139.70, '2026-01-02 00:00:00.000000', 'M2', NULL, 'SECRET-B'),
+  (3, 't1', 'Charlie', 'CH-3', 'ACTIVE',      25, 35.66, 139.73, '2026-01-02 00:00:00.000000', 'M1', 31,   NULL),
+  (4, 't2', 'Other',   'OT-4', 'ACTIVE',      99, 34.69, 135.50, '2026-01-03 00:00:00.000000', 'M2', 41,   'SECRET-X');
 
 INSERT INTO drones (id, tenant_id, carrier_id, name, battery, created_at) VALUES
   (11, 't1', 1, 'A-1', 90, '2026-02-01 00:00:00.000000'),

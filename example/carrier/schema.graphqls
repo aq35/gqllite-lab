@@ -31,6 +31,8 @@ type Carrier {
   "到着予定時刻。予測できない場合は null"
   estimatedArrival: DateTime
   createdAt: DateTime!
+  "機種（全テナント共通のマスタ）"
+  model: Model!
   "搭載中のドローン"
   mountedDrone: Drone
   "所属ドローン（ページング）"
@@ -49,6 +51,14 @@ type Drone {
   batteryLevel: String!
   createdAt: DateTime!
   carrier: Carrier!
+}
+
+"機種"
+type Model {
+  code: ID!
+  name: String!
+  "最大積載量（kg）"
+  maxPayloadKg: Float!
 }
 
 type Pilot {

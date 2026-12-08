@@ -24,8 +24,16 @@ type Carrier struct {
 	Lat                float64   `db:"lat"`
 	Lng                float64   `db:"lng"`
 	CreatedAt          time.Time `db:"created_at"`
+	ModelCode          string    `db:"model_code"`
 	MountedDroneID     *int64    `db:"mounted_drone_id"`
 	InternalSecretCode *string   `db:"internal_secret_code"`
+}
+
+// Model は機種マスタ（models テーブル）。全テナント共通の参照データ。
+type Model struct {
+	Code         string  `db:"code"`
+	Name         string  `db:"name"`
+	MaxPayloadKg float64 `db:"max_payload_kg"`
 }
 
 // Drone は drones テーブルの行の形。

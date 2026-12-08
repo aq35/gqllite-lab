@@ -68,8 +68,9 @@ type tableDef struct {
 	goType reflect.Type
 	pk     *node
 	scope  *node
-	repo   *sqlrepo.Table
-	object *objectDef
+	repo     *sqlrepo.Table
+	object   *objectDef
+	unscoped string // 共有テーブルにした理由（NewUnscopedTable）
 }
 
 // Table は DB のテーブルと、その行の形を表す Go の構造体 T の対応。
@@ -85,6 +86,24 @@ func NewTable[T any, K comparable](r *Registry, name string, pk Column[T, K], sc
 		return &Table[T]{d}
 	}
 	t, err := sqlrepo.NewTable(name, pk.n.column, scopeCol.n.column, dbColumns(d.goType))
+	if err != nil {
+		r.errorf("gqllite: table %s: %w", name, err)
+	}
+	d.repo = t
+	return &Table[T]{d}
+}
+
+// NewUnscopedTable はスコープ列の無い共有テーブル（国コード・機種マスタなど）を登録する。
+// どのテナントからも同じ行が見えるので、テナント固有のデータを置いてはいけない。
+// reason は必須で、起動時のログと Explain に出る（監査用）。
+func NewUnscopedTable[T any, K comparable](r *Registry, name string, pk Column[T, K], reason string) *Table[T] {
+	d := &tableDef{name: name, goType: typeOf[T](), pk: pk.n, unscoped: reason}
+	r.tables = append(r.tables, d)
+	if pk.n.err != nil {
+		r.errs = append(r.errs, pk.n.err)
+		return &Table[T]{d}
+	}
+	t, err := sqlrepo.NewUnscopedTable(name, pk.n.column, reason, dbColumns(d.goType))
 	if err != nil {
 		r.errorf("gqllite: table %s: %w", name, err)
 	}
@@ -499,7 +518,9 @@ func (r *Registry) validate() error {
 	}
 	for _, t := range r.tables {
 		visit(t.pk, nil)
-		visit(t.scope, nil)
+		if t.scope != nil {
+			visit(t.scope, nil)
+		}
 		if t.object == nil {
 			add("gqllite: table %s is not bound to any GraphQL type (use Bind)", t.name)
 		}

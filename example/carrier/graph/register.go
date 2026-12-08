@@ -21,8 +21,13 @@ var (
 	carrierLat       = gqllite.Col(func(c *domain.Carrier) *float64 { return &c.Lat })
 	carrierLng       = gqllite.Col(func(c *domain.Carrier) *float64 { return &c.Lng })
 	carrierCreatedAt = gqllite.Col(func(c *domain.Carrier) *time.Time { return &c.CreatedAt })
+	carrierModel     = gqllite.Col(func(c *domain.Carrier) *string { return &c.ModelCode })
 	carrierMounted   = gqllite.Col(func(c *domain.Carrier) **int64 { return &c.MountedDroneID })
 	carrierSecret    = gqllite.Col(func(c *domain.Carrier) **string { return &c.InternalSecretCode })
+
+	modelCode    = gqllite.Col(func(m *domain.Model) *string { return &m.Code })
+	modelName    = gqllite.Col(func(m *domain.Model) *string { return &m.Name })
+	modelPayload = gqllite.Col(func(m *domain.Model) *float64 { return &m.MaxPayloadKg })
 
 	droneID        = gqllite.Col(func(d *domain.Drone) *int64 { return &d.ID })
 	droneTenant    = gqllite.Col(func(d *domain.Drone) *string { return &d.TenantID })
@@ -54,6 +59,7 @@ func Register(r *gqllite.Registry, etaClient eta.Client) {
 	carriers := gqllite.NewTable(r, "carriers", carrierID, carrierTenant)
 	drones := gqllite.NewTable(r, "drones", droneID, droneTenant)
 	pilots := gqllite.NewTable(r, "pilots", pilotID, pilotTenant)
+	models := gqllite.NewUnscopedTable(r, "models", modelCode, "機種マスタは全テナント共通の参照データ（メーカー公表値のみ）")
 
 	// 計算（純粋関数）
 	displayName := gqllite.Derive2(carrierName, carrierCode, domain.DisplayName)
@@ -73,6 +79,7 @@ func Register(r *gqllite.Registry, etaClient eta.Client) {
 	c.Field("canDispatch", canDispatch)
 	c.Field("estimatedArrival", arrival)
 	c.Field("createdAt", carrierCreatedAt)
+	c.Field("model", gqllite.BelongsTo(carrierModel, models, modelCode))
 	c.Field("mountedDrone", gqllite.BelongsToOpt(carrierMounted, drones, droneID))
 	c.Field("drones", gqllite.HasMany(carrierID, drones, droneCarrierID,
 		gqllite.OrderBy(droneCreatedAt.Asc()), gqllite.MaxFirst(50)))
@@ -86,6 +93,11 @@ func Register(r *gqllite.Registry, etaClient eta.Client) {
 	d.Field("batteryLevel", gqllite.Derive1(droneBattery, domain.BatteryLevel))
 	d.Field("createdAt", droneCreatedAt)
 	d.Field("carrier", gqllite.BelongsTo(droneCarrierID, carriers, carrierID))
+
+	m := gqllite.Bind(r, "Model", models)
+	m.Field("code", modelCode)
+	m.Field("name", modelName)
+	m.Field("maxPayloadKg", modelPayload)
 
 	p := gqllite.Bind(r, "Pilot", pilots)
 	p.Field("id", pilotID)

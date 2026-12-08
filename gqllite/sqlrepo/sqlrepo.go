@@ -30,6 +30,7 @@ type Table struct {
 	name     string
 	pk       string
 	scopeCol string
+	unscoped string // スコープ列の無い共有テーブルにした理由（空ならスコープ付き）
 	allowed  map[string]bool
 }
 
@@ -51,6 +52,31 @@ func NewTable(name, pk, scopeCol string, allowed []string) (*Table, error) {
 	}
 	return t, nil
 }
+
+// NewUnscopedTable はスコープ列の無い共有テーブル（国コード・機種マスタなど）を作る。
+// テナント条件は付かないが、QuerySpec を作るには引き続き有効なスコープ（認証済みのリクエスト）が必要。
+// reason は監査用に残す理由で、空にはできない。
+func NewUnscopedTable(name, pk, reason string, allowed []string) (*Table, error) {
+	if strings.TrimSpace(reason) == "" {
+		return nil, fmt.Errorf("sqlrepo: unscoped table %s needs a reason", name)
+	}
+	t := &Table{name: name, pk: pk, unscoped: reason, allowed: map[string]bool{}}
+	for _, id := range append([]string{name, pk}, allowed...) {
+		if !identRe.MatchString(id) {
+			return nil, fmt.Errorf("sqlrepo: invalid identifier %q", id)
+		}
+	}
+	for _, c := range allowed {
+		t.allowed[c] = true
+	}
+	if !t.allowed[pk] {
+		return nil, fmt.Errorf("sqlrepo: table %s: column %q is not in the allowed list", name, pk)
+	}
+	return t, nil
+}
+
+// Unscoped はスコープ列の無い共有テーブルなら、その理由を返す。
+func (t *Table) Unscoped() (reason string, ok bool) { return t.unscoped, t.unscoped != "" }
 
 // Name はテーブル名。
 func (t *Table) Name() string { return t.name }
@@ -204,26 +230,30 @@ func (q *QuerySpec) SelectStatements(batchSize int) ([]Statement, error) {
 }
 
 func (q *QuerySpec) where(sb *strings.Builder, args []any, keys []any) []any {
-	t := q.table
-	sb.WriteString(" WHERE ")
-	sb.WriteString(quote(t.scopeCol))
-	sb.WriteString(" = ?")
-	args = append(args, q.scope.ID())
+	var conds []string
+	conds, args = q.table.scopeCond(conds, args, q.scope)
 	if q.hasIn {
-		sb.WriteString(" AND ")
-		sb.WriteString(quote(q.inCol))
-		sb.WriteString(" IN (")
-		sb.WriteString(placeholders(len(keys)))
-		sb.WriteString(")")
+		conds = append(conds, quote(q.inCol)+" IN ("+placeholders(len(keys))+")")
 		args = append(args, keys...)
 	}
 	if len(q.after) > 0 {
 		cond, cargs := cursorCondition(q.order, q.after)
-		sb.WriteString(" AND ")
-		sb.WriteString(cond)
+		conds = append(conds, cond)
 		args = append(args, cargs...)
 	}
+	if len(conds) > 0 {
+		sb.WriteString(" WHERE ")
+		sb.WriteString(strings.Join(conds, " AND "))
+	}
 	return args
+}
+
+// scopeCond はテナント条件を足す（共有テーブルでは足さない）。
+func (t *Table) scopeCond(conds []string, args []any, s scope.Tenant) ([]string, []any) {
+	if t.unscoped != "" {
+		return conds, args
+	}
+	return append(conds, quote(t.scopeCol)+" = ?"), append(args, s.ID())
 }
 
 func (q *QuerySpec) selectOne(keys []any) Statement {
@@ -275,10 +305,12 @@ func (q *QuerySpec) CountByStatements(col string, batchSize int) ([]Statement, e
 	t := q.table
 	var out []Statement
 	for _, chunk := range chunks(q.inKeys, batchSize) {
-		args := append([]any{q.scope.ID()}, chunk...)
+		conds, args := t.scopeCond(nil, nil, q.scope)
+		conds = append(conds, quote(col)+" IN ("+placeholders(len(chunk))+")")
+		args = append(args, chunk...)
 		out = append(out, Statement{
-			SQL: fmt.Sprintf("SELECT %s AS `__key`, COUNT(*) AS `__count` FROM %s WHERE %s = ? AND %s IN (%s) GROUP BY %s",
-				quote(col), quote(t.name), quote(t.scopeCol), quote(col), placeholders(len(chunk)), quote(col)),
+			SQL: fmt.Sprintf("SELECT %s AS `__key`, COUNT(*) AS `__count` FROM %s WHERE %s GROUP BY %s",
+				quote(col), quote(t.name), strings.Join(conds, " AND "), quote(col)),
 			Args: args,
 		})
 	}
@@ -291,10 +323,12 @@ func (q *QuerySpec) CountStatement() (Statement, error) {
 		return Statement{}, err
 	}
 	t := q.table
-	return Statement{
-		SQL:  fmt.Sprintf("SELECT COUNT(*) AS `__count` FROM %s WHERE %s = ?", quote(t.name), quote(t.scopeCol)),
-		Args: []any{q.scope.ID()},
-	}, nil
+	conds, args := t.scopeCond(nil, nil, q.scope)
+	sql := "SELECT COUNT(*) AS `__count` FROM " + quote(t.name)
+	if len(conds) > 0 {
+		sql += " WHERE " + strings.Join(conds, " AND ")
+	}
+	return Statement{SQL: sql, Args: args}, nil
 }
 
 // Store は行の取得を抽象化する。*Repo（MySQL）と *Memory（テスト用）が実装する。

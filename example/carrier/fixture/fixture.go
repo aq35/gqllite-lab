@@ -17,10 +17,10 @@ func ts(s string) time.Time {
 
 // Rows は seed.sql と同じ行を返す（呼ぶたびに新しいマップを作る）。
 func Rows() map[string][]map[string]any {
-	carrier := func(id int64, tenant, name, code, status string, battery int64, lat, lng float64, created string, mounted, secret any) map[string]any {
+	carrier := func(id int64, tenant, name, code, status string, battery int64, lat, lng float64, created, model string, mounted, secret any) map[string]any {
 		return map[string]any{
 			"id": id, "tenant_id": tenant, "name": name, "code": code, "status": status, "battery_pct": battery,
-			"lat": lat, "lng": lng, "created_at": ts(created), "mounted_drone_id": mounted, "internal_secret_code": secret,
+			"lat": lat, "lng": lng, "created_at": ts(created), "model_code": model, "mounted_drone_id": mounted, "internal_secret_code": secret,
 		}
 	}
 	drone := func(id int64, tenant string, carrierID int64, name string, battery int64, created string) map[string]any {
@@ -31,10 +31,14 @@ func Rows() map[string][]map[string]any {
 	}
 	return map[string][]map[string]any{
 		"carriers": {
-			carrier(1, "t1", "Alpha", "AL-1", "ACTIVE", 85, 35.68, 139.76, "2026-01-01 00:00:00", int64(11), "SECRET-A"),
-			carrier(2, "t1", "Bravo", "BR-2", "MAINTENANCE", 90, 35.69, 139.70, "2026-01-02 00:00:00", nil, "SECRET-B"),
-			carrier(3, "t1", "Charlie", "CH-3", "ACTIVE", 25, 35.66, 139.73, "2026-01-02 00:00:00", int64(31), nil),
-			carrier(4, "t2", "Other", "OT-4", "ACTIVE", 99, 34.69, 135.50, "2026-01-03 00:00:00", int64(41), "SECRET-X"),
+			carrier(1, "t1", "Alpha", "AL-1", "ACTIVE", 85, 35.68, 139.76, "2026-01-01 00:00:00", "M1", int64(11), "SECRET-A"),
+			carrier(2, "t1", "Bravo", "BR-2", "MAINTENANCE", 90, 35.69, 139.70, "2026-01-02 00:00:00", "M2", nil, "SECRET-B"),
+			carrier(3, "t1", "Charlie", "CH-3", "ACTIVE", 25, 35.66, 139.73, "2026-01-02 00:00:00", "M1", int64(31), nil),
+			carrier(4, "t2", "Other", "OT-4", "ACTIVE", 99, 34.69, 135.50, "2026-01-03 00:00:00", "M2", int64(41), "SECRET-X"),
+		},
+		"models": {
+			{"code": "M1", "name": "Heavy Lifter", "max_payload_kg": 25.5},
+			{"code": "M2", "name": "Scout", "max_payload_kg": 3.0},
 		},
 		"drones": {
 			drone(11, "t1", 1, "A-1", 90, "2026-02-01 00:00:00"),

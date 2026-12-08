@@ -40,7 +40,7 @@ func (m *Memory) filtered(q *QuerySpec) ([]map[string]any, error) {
 	}
 	var out []map[string]any
 	for _, r := range rows {
-		if KeyString(r[q.table.scopeCol]) != q.scope.ID() {
+		if q.table.unscoped == "" && KeyString(r[q.table.scopeCol]) != q.scope.ID() {
 			continue
 		}
 		if keys != nil && !keys[KeyString(r[q.inCol])] {
