@@ -36,3 +36,21 @@ jobs:
         run: go vet ./...
       - name: test (memory + MySQL 8.0)
         run: go test -race -count=1 ./...
+
+  playground:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: playground
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: playground/package-lock.json
+      - run: npm ci
+      - name: typecheck + build
+        run: npm run build
+      - name: embedded dist is up to date
+        run: git diff --exit-code -- ../gqllite/playground/dist || (echo "run 'npm run build' in playground/ and commit gqllite/playground/dist" && exit 1)

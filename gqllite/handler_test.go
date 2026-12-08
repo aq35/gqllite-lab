@@ -56,10 +56,45 @@ func TestHandler(t *testing.T) {
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET: %d", w.Code)
 	}
-	req = httptest.NewRequest(http.MethodGet, "/playground", nil)
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "graphiql") {
-		t.Errorf("playground: %d", w.Code)
+}
+
+func TestPlaygroundServing(t *testing.T) {
+	h := newHandler(t)
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+
+	if w := get("/playground"); w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != "/playground/" {
+		t.Errorf("redirect: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	w := get("/playground/")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `<div id="app">`) {
+		t.Fatalf("index: %d %s", w.Code, w.Body.String())
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") {
+		t.Errorf("CSP: %q", csp)
+	}
+	// 外部 CDN を読まない
+	if strings.Contains(w.Body.String(), "https://") {
+		t.Errorf("index.html references an external URL:\n%s", w.Body.String())
+	}
+	if w := get("/playground/assets/app.js"); w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "javascript") {
+		t.Errorf("app.js: %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+
+	w = get("/playground/config.json")
+	var cfg struct {
+		Endpoint       string            `json:"endpoint"`
+		DebugAvailable bool              `json:"debugAvailable"`
+		Limits         map[string]int    `json:"limits"`
+		DefaultHeaders map[string]string `json:"defaultHeaders"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
+		t.Fatalf("config.json: %v %s", err, w.Body.String())
+	}
+	if cfg.Endpoint != "/graphql" || !cfg.DebugAvailable || cfg.Limits["maxDepth"] != 10 || cfg.DefaultHeaders["X-Tenant-ID"] != "{{tenant}}" {
+		t.Errorf("config.json: %+v", cfg)
 	}
 }

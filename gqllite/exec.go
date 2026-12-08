@@ -37,6 +37,8 @@ type Response struct {
 	HasData bool
 	// Stats はログと観測用（レスポンスには出さない）。
 	Stats Stats
+	// Debug は ExecOptions.Debug のときだけ付く（extensions.debug）。
+	Debug *Debug
 }
 
 // Stats は 1 リクエストの実行統計。
@@ -76,6 +78,17 @@ func (r *Response) MarshalJSON() ([]byte, error) {
 		}
 		buf.Write(b)
 	}
+	if r.Debug != nil {
+		if buf.Len() > 1 {
+			buf.WriteByte(',')
+		}
+		b, err := json.Marshal(map[string]any{"debug": r.Debug})
+		if err != nil {
+			return nil, err
+		}
+		buf.WriteString(`"extensions":`)
+		buf.Write(b)
+	}
 	buf.WriteByte('}')
 	return buf.Bytes(), nil
 }
@@ -84,6 +97,7 @@ func (r *Response) MarshalJSON() ([]byte, error) {
 
 // FetchEvent は Store の呼び出し 1 回の記録。
 type FetchEvent struct {
+	Level   int    // 階層（1 始まり）
 	Op      string // "fetch" / "countBy" / "count"
 	Table   string
 	Scope   string
@@ -92,10 +106,13 @@ type FetchEvent struct {
 	Keys    []any
 	Rows    int
 	Err     error
+	Elapsed time.Duration
 }
 
 // BatchEvent は Batch 関数の呼び出し 1 回の記録。
 type BatchEvent struct {
+	Level    int  // 階層（1 始まり）
+	Each     bool // LoadEach
 	Name     string
 	Scope    string
 	Keys     []any         // 渡したキー
@@ -160,10 +177,30 @@ func (e *Engine) Schema() *ast.Schema { return e.reg.schema }
 
 // Execute はリクエストを処理する。principal は nil でもよい（その場合 DB を引くフィールドは UNAUTHENTICATED）。
 func (e *Engine) Execute(ctx context.Context, principal *Principal, req Request) *Response {
+	return e.ExecuteWith(ctx, principal, req, ExecOptions{})
+}
+
+// ExecOptions は 1 リクエストだけの実行オプション。
+type ExecOptions struct {
+	// Debug は extensions.debug（計画・階層ごとの取得と Batch・SQL・時間）を付ける。
+	// Config.DebugEnabled が false なら無視する。
+	Debug bool
+}
+
+// ExecuteWith は Execute にオプションを付けたもの。
+func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Request, opts ExecOptions) *Response {
 	resp := &Response{}
+	var dbg *debugCollector
+	if opts.Debug && e.cfg.DebugEnabled {
+		dbg = newDebugCollector()
+		resp.Debug = dbg.out
+		ctx = sqlrepo.WithTrace(ctx, dbg.sql)
+		defer dbg.finish(resp)
+	}
 
 	// 1. パースと検証（結果はクエリ文字列単位でキャッシュ）
 	doc, gerrs, hit := e.load(req.Query)
+	dbg.mark("parse")
 	resp.Stats.CacheHit = hit
 	if gerrs != nil {
 		resp.Errors = gerrs
@@ -186,26 +223,30 @@ func (e *Engine) Execute(ctx context.Context, principal *Principal, req Request)
 
 	// 4. 計画（深さ・エイリアス・ページサイズ・フィールド認可をここで確定。I/O はまだしない）
 	plan, perr := buildPlan(e.reg, e.cfg, op, vars, principal)
+	dbg.mark("plan")
 	if perr != nil {
 		resp.Errors = []*Error{perr}
 		return resp
 	}
+	dbg.plan(plan)
 	resp.Stats.Depth, resp.Stats.Aliases, resp.Stats.Levels = plan.depth, plan.aliases, len(plan.levels)
 
 	// 5. 実行（階層 × 段）
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.QueryTimeout)
 	defer cancel()
-	st := &execState{e: e, ctx: ctx, principal: principal, plan: plan, states: map[*objectSet]*setState{}}
+	st := &execState{e: e, ctx: ctx, principal: principal, plan: plan, states: map[*objectSet]*setState{}, dbg: dbg}
 	if principal != nil {
 		st.scope, st.scopeErr = scope.New(principal.TenantID)
 	} else {
 		st.scopeErr = scope.ErrNoScope
 	}
 	st.run()
+	dbg.mark("execute")
 
 	// 6. 組み立て（Null 伝播を含む）
 	a := &assembler{st: st, mask: e.cfg.MaskInternalErrors}
 	data, ok := a.root(plan.root)
+	dbg.mark("assemble")
 	resp.HasData = true
 	if ok {
 		resp.Data = data
@@ -274,12 +315,17 @@ type execState struct {
 
 	fetches    atomic.Int64
 	batchCalls atomic.Int64
+	level      int // 実行中の階層（1 始まり。階層の切り替えは逐次なので並行に読んでよい）
+	dbg        *debugCollector
 }
 
 func (st *execState) run() {
-	for _, level := range st.plan.levels {
+	for i, level := range st.plan.levels {
+		st.level = i + 1
+		start := time.Now()
 		st.fetchLevel(level)
 		st.evalLevel(level)
+		st.dbg.levelDone(st.level, time.Since(start))
 	}
 }
 
@@ -482,6 +528,8 @@ func plainKey(v any) (any, bool) {
 
 func (st *execState) hookFetch(ev FetchEvent) {
 	st.fetches.Add(1)
+	ev.Level = st.level
+	st.dbg.fetch(ev)
 	if h := st.e.hooks.OnFetch; h != nil {
 		h(ev)
 	}
@@ -504,8 +552,9 @@ func (st *execState) fetchGroup(g *fetchGroup) {
 	case fetchRoot:
 		spec.OrderBy(g.order...).After(g.page.after).Limit(g.page.first + 1)
 	}
+	start := time.Now()
 	g.rows, g.err = store.Fetch(st.ctx, spec)
-	st.hookFetch(FetchEvent{Op: "fetch", Table: g.table.name, Scope: st.scope.ID(), Columns: g.cols, InCol: g.col, Keys: g.keys, Rows: len(g.rows), Err: g.err})
+	st.hookFetch(FetchEvent{Op: "fetch", Table: g.table.name, Scope: st.scope.ID(), Columns: g.cols, InCol: g.col, Keys: g.keys, Rows: len(g.rows), Err: g.err, Elapsed: time.Since(start)})
 	if g.err != nil || !g.needCount {
 		return
 	}
@@ -517,11 +566,13 @@ func (st *execState) fetchGroup(g *fetchGroup) {
 	switch g.kind {
 	case fetchPage:
 		cs.WhereIn(g.col, g.keys)
+		start = time.Now()
 		g.counts, g.cntErr = store.CountBy(st.ctx, cs, g.col)
-		st.hookFetch(FetchEvent{Op: "countBy", Table: g.table.name, Scope: st.scope.ID(), InCol: g.col, Keys: g.keys, Err: g.cntErr})
+		st.hookFetch(FetchEvent{Op: "countBy", Table: g.table.name, Scope: st.scope.ID(), InCol: g.col, Keys: g.keys, Err: g.cntErr, Elapsed: time.Since(start)})
 	case fetchRoot:
+		start = time.Now()
 		g.total, g.cntErr = store.Count(st.ctx, cs)
-		st.hookFetch(FetchEvent{Op: "count", Table: g.table.name, Scope: st.scope.ID(), Err: g.cntErr})
+		st.hookFetch(FetchEvent{Op: "count", Table: g.table.name, Scope: st.scope.ID(), Err: g.cntErr, Elapsed: time.Since(start)})
 	}
 }
 
@@ -753,8 +804,8 @@ func (st *execState) callBatch(g *batchGroup, keys []any) {
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err() // 期限を過ぎてから返った結果は使わない
 	}
-	if h := st.e.hooks.OnBatch; h != nil {
-		ev := BatchEvent{Name: g.def.name, Scope: st.scope.ID(), Keys: keys, Err: err, Elapsed: time.Since(start)}
+	if h := st.e.hooks.OnBatch; h != nil || st.dbg != nil {
+		ev := BatchEvent{Level: st.level, Each: g.def.each, Name: g.def.name, Scope: st.scope.ID(), Keys: keys, Err: err, Elapsed: time.Since(start)}
 		for k := range vals {
 			ev.Returned = append(ev.Returned, k)
 		}
@@ -763,7 +814,10 @@ func (st *execState) callBatch(g *batchGroup, keys []any) {
 				ev.Returned = append(ev.Returned, k)
 			}
 		}
-		h(ev)
+		st.dbg.batch(ev)
+		if h != nil {
+			h(ev)
+		}
 	}
 	requested := make(map[any]bool, len(keys))
 	for _, k := range keys {

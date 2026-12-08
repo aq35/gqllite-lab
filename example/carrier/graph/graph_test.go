@@ -2,6 +2,7 @@ package graph_test
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"io"
 	"log/slog"
@@ -768,4 +769,35 @@ func TestGeneratedFieldsUpToDate(t *testing.T) {
 	if string(got) != string(want) {
 		t.Error("schema/fields_gen.go is stale; run go generate ./example/carrier")
 	}
+}
+
+func TestDebugExtension(t *testing.T) {
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnv(t, b)
+		q := gqllite.Request{Query: `{ carriers(first: 2) { nodes { name estimatedArrival drones(first: 1) { nodes { name } } pilots { licenseStatus } } } }`}
+		resp := e.eng.ExecuteWith(context.Background(), t1, q, gqllite.ExecOptions{Debug: true})
+		d := resp.Debug
+		if d == nil {
+			t.Fatal("no debug")
+		}
+		if len(d.Levels) != 2 || len(d.Levels[0].Fetches) != 1 || len(d.Levels[0].Batches) != 1 {
+			t.Errorf("levels = %+v", d.Levels)
+		}
+		if len(d.SQL) == 0 || !strings.Contains(d.SQL[0].Text, "FROM `carriers`") {
+			t.Errorf("sql = %+v", d.SQL)
+		}
+		if len(d.Sets) != 3 || d.TimingMs["total"] <= 0 {
+			t.Errorf("sets = %d timing = %v", len(d.Sets), d.TimingMs)
+		}
+		raw, _ := json.Marshal(resp)
+		if !strings.Contains(string(raw), `"extensions":{"debug":`) {
+			t.Errorf("no extensions in %s", raw)
+		}
+		// 本番設定では付かない
+		cfg := gqllite.DefaultConfig()
+		e2 := newEnvWith(t, b, cfg, fixture.ETA())
+		if r := e2.eng.ExecuteWith(context.Background(), t1, q, gqllite.ExecOptions{Debug: true}); r.Debug != nil {
+			t.Error("debug leaked with DebugEnabled=false")
+		}
+	})
 }

@@ -361,16 +361,19 @@ func NewRepo(db Queryer, batchSize int) *Repo {
 // OnStatement は SQL を発行するたびに呼ばれるフックを設定する（記録・テスト用）。
 func (r *Repo) OnStatement(fn func(Statement)) { r.hook = fn }
 
-func (r *Repo) query(ctx context.Context, st Statement) ([]map[string]any, error) {
+func (r *Repo) query(ctx context.Context, st Statement) (out []map[string]any, err error) {
 	if r.hook != nil {
 		r.hook(st)
+	}
+	if trace := traceFrom(ctx); trace != nil {
+		start := time.Now()
+		defer func() { trace(StatementTrace{Statement: st, Rows: len(out), Elapsed: time.Since(start), Err: err}) }()
 	}
 	rows, err := r.db.QueryxContext(ctx, st.SQL, st.Args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []map[string]any
 	for rows.Next() {
 		m := map[string]any{}
 		if err := rows.MapScan(m); err != nil {
@@ -379,6 +382,27 @@ func (r *Repo) query(ctx context.Context, st Statement) ([]map[string]any, error
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// StatementTrace は実行した SQL 1 本の記録。
+type StatementTrace struct {
+	Statement
+	Rows    int
+	Elapsed time.Duration
+	Err     error
+	Memory  bool // Memory が「同じ意味の SQL」として報告したもの（実際には実行していない）
+}
+
+type traceKey struct{}
+
+// WithTrace は、この ctx で実行した SQL を fn に報告させる（リクエスト単位のデバッグ表示用）。fn は並行に呼ばれうる。
+func WithTrace(ctx context.Context, fn func(StatementTrace)) context.Context {
+	return context.WithValue(ctx, traceKey{}, fn)
+}
+
+func traceFrom(ctx context.Context) func(StatementTrace) {
+	fn, _ := ctx.Value(traceKey{}).(func(StatementTrace))
+	return fn
 }
 
 // Fetch は行を取得する。値はドライバの型のまま（[]byte・int64・time.Time・nil）返す。

@@ -58,6 +58,7 @@ func run(logger *slog.Logger) error {
 	cfg := gqllite.DefaultConfig()
 	if os.Getenv("GQLLITE_ENV") != "production" {
 		cfg = gqllite.DevelopmentConfig()
+		cfg.PlaygroundQuery = playgroundQuery
 	}
 
 	db, err := sqlx.Open("mysql", dsn)
@@ -103,3 +104,18 @@ func newEngine(store sqlrepo.Store, cfg gqllite.Config, logger *slog.Logger) (*g
 	}
 	return gqllite.New(reg, store, cfg, logger)
 }
+
+const playgroundQuery = `query Carriers($lat: Float! = 35.68, $lng: Float! = 139.76) {
+  carriers(first: 3) {
+    nodes {
+      id
+      name
+      readiness
+      distanceKm(lat: $lat, lng: $lng)
+      model { name maxPayloadKg }
+      drones(first: 2) { nodes { name } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+`

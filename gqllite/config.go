@@ -26,12 +26,16 @@ type Config struct {
 	IntrospectionEnabled bool
 	PlaygroundEnabled    bool
 	MaskInternalErrors   bool
+	DebugEnabled         bool // X-Gqllite-Debug: 1 のリクエストに extensions.debug（SQL・計画・時間）を付ける。本番では無効にする
 
 	// HTTP
 	EndpointPath   string
 	PlaygroundPath string
-	MaxBodyBytes   int64
-	AllowedOrigins []string // "*" はすべて許可
+	// Playground の初期値。ヘッダーの値には環境変数 {{name}} を書ける（例: "X-Tenant-ID": "{{tenant}}"）
+	PlaygroundHeaders map[string]string
+	PlaygroundQuery   string
+	MaxBodyBytes      int64
+	AllowedOrigins    []string // "*" はすべて許可
 }
 
 // DefaultConfig は本番向けの安全な既定値を返す。
@@ -60,6 +64,8 @@ func DevelopmentConfig() Config {
 	c.IntrospectionEnabled = true
 	c.PlaygroundEnabled = true
 	c.MaskInternalErrors = false
+	c.DebugEnabled = true
+	c.PlaygroundHeaders = map[string]string{"X-Tenant-ID": "{{tenant}}", "X-User-ID": "{{user}}", "X-Roles": "{{roles}}"}
 	c.AllowedOrigins = []string{"http://localhost:3000", "http://localhost:5173"}
 	return c
 }

@@ -3,7 +3,6 @@ package gqllite
 import (
 	"encoding/json"
 	"errors"
-	"html/template"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -52,7 +51,7 @@ func HeaderAuthenticator() Authenticator {
 	}
 }
 
-// Handler は POST /graphql と GET /playground を提供する。
+// Handler は POST /graphql と GET /playground/ を提供する。
 type Handler struct {
 	exec *Engine
 	cfg  Config
@@ -69,7 +68,7 @@ func NewHandler(exec *Engine, auth Authenticator, logger *slog.Logger) *Handler 
 	h := &Handler{exec: exec, cfg: exec.cfg, auth: auth, log: logger, mux: http.NewServeMux()}
 	h.mux.HandleFunc(h.cfg.EndpointPath, h.serveGraphQL)
 	if h.cfg.PlaygroundEnabled {
-		h.mux.HandleFunc(h.cfg.PlaygroundPath, h.servePlayground)
+		h.mountPlayground()
 	}
 	return h
 }
@@ -88,7 +87,7 @@ func (h *Handler) cors(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Add("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-ID, X-User-ID, X-Roles")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-ID, X-User-ID, X-Roles, X-Gqllite-Debug")
 	w.Header().Set("Access-Control-Max-Age", "600")
 }
 
@@ -140,7 +139,7 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	resp := h.exec.Execute(r.Context(), principal, req)
+	resp := h.exec.ExecuteWith(r.Context(), principal, req, ExecOptions{Debug: r.Header.Get("X-Gqllite-Debug") == "1"})
 	elapsed := time.Since(start)
 
 	codes := make([]string, 0, len(resp.Errors))
@@ -174,41 +173,3 @@ func writeErrors(w http.ResponseWriter, status int, errs ...*Error) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(&Response{Errors: errs})
 }
-
-func (h *Handler) servePlayground(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = playgroundTmpl.Execute(w, map[string]string{"Endpoint": h.cfg.EndpointPath})
-}
-
-// GraphiQL（CDN 配信）。ヘッダー欄に開発用のテナント ID を入れてある。
-var playgroundTmpl = template.Must(template.New("playground").Parse(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-  <meta charset="utf-8" />
-  <title>gqllite playground</title>
-  <style>body { margin: 0; height: 100vh; } #graphiql { height: 100vh; }</style>
-  <link rel="stylesheet" href="https://unpkg.com/graphiql@3/graphiql.min.css" />
-</head>
-<body>
-  <div id="graphiql">Loading…</div>
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/graphiql@3/graphiql.min.js"></script>
-  <script>
-    const fetcher = GraphiQL.createFetcher({ url: {{.Endpoint}} });
-    const root = ReactDOM.createRoot(document.getElementById('graphiql'));
-    root.render(React.createElement(GraphiQL, {
-      fetcher,
-      defaultEditorToolsVisibility: true,
-      defaultHeaders: JSON.stringify({ "X-Tenant-ID": "t1", "X-User-ID": "dev", "X-Roles": "ADMIN" }, null, 2),
-      defaultQuery: "query {\n  carriers(first: 2) {\n    nodes { id name displayName canDispatch estimatedArrival drones(first: 2) { nodes { name } } }\n    pageInfo { hasNextPage endCursor }\n  }\n}\n",
-    }));
-  </script>
-</body>
-</html>
-`))

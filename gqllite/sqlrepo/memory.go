@@ -55,7 +55,14 @@ func (m *Memory) filtered(q *QuerySpec) ([]map[string]any, error) {
 }
 
 // Fetch は Repo.Fetch と同じ意味で行を返す。
-func (m *Memory) Fetch(_ context.Context, q *QuerySpec) ([]map[string]any, error) {
+func (m *Memory) Fetch(ctx context.Context, q *QuerySpec) ([]map[string]any, error) {
+	if trace := traceFrom(ctx); trace != nil {
+		if sts, err := q.SelectStatements(500); err == nil {
+			for _, st := range sts {
+				trace(StatementTrace{Statement: st, Memory: true})
+			}
+		}
+	}
 	if q.hasIn && len(q.inKeys) == 0 {
 		if err := q.validate(); err != nil {
 			return nil, err
