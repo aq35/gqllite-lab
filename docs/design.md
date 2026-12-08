@@ -5,7 +5,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| ステータス | Draft v0.2（設計確定版。実装は v0.1 マイルストーンで行う） |
+| ステータス | Draft v0.2（設計確定版）。v0.1 と v0.2 の機能、および Vue 製 Playground を実装済み（§18 の実装メモ） |
 | 対象 | Go 1.25+ / MySQL 8.0 / sqlx |
 | 最終更新 | 2026-12-08 |
 
@@ -934,14 +934,15 @@ carriers (CarrierConnection!, S1)
 | 機能 | 予定 |
 |---|---|
 | Union / Interface（実行時に型が決まるもの） | v0.3 |
-| ページング以外の引数（計算フィールドの引数、フィルタ、並び順の指定） | v0.2（引数を Value の入力として扱う） |
-| 単一対象の取得（`LoadEach`） | v0.2（保証範囲外であることを明示して提供） |
-| 外部サービスを取得元とするオブジェクト型（リレーションの取得元をカスタムにする） | v0.2 |
-| 入力型・フィールド名定数のコード生成 | v0.2 |
-| スコープの無い共有マスタテーブル（`Unscoped`） | v0.2 で検討 |
+| ページング以外の引数（計算フィールドの引数） | **v0.2 で実装**（`gqllite.Arg`） |
+| フィルタ・並び順を指定する引数 | v0.3 |
+| 単一対象の取得（`LoadEach`） | **v0.2 で実装**（保証範囲外であることを起動時に警告） |
+| 外部サービスを取得元とするオブジェクト型（リレーションの取得元をカスタムにする） | v0.3 に延期 |
+| フィールド名定数のコード生成、型付きの入力 | **v0.2 で実装**（`gqllite gen`、`DeriveStruct`） |
+| スコープの無い共有マスタテーブル（`Unscoped`） | **v0.2 で実装**（`NewUnscopedTable`） |
 | リクエストをまたいだキャッシュ・共有 | 未定 |
 | コスト分析、Persisted Query、OpenTelemetry | v0.3 |
-| Vue 製 Playground（v0.1 設計書 §16） | v0.4 |
+| Vue 製 Playground（v0.1 設計書 §16） | **前倒しで実装**（§18 の実装メモ） |
 | PostgreSQL | 未定 |
 | `@defer` / `@stream` | 対応しない（introspection からも隠す） |
 
@@ -956,7 +957,7 @@ v0.1 設計書の §11・§12・§13・§14・§15・§17 を、次の点だけ�
 | 負荷制限 | 深さ・エイリアス数・`first` の上限（`min(MaxFirst, Config.MaxPageSize)`）を計画時に検証する。コスト分析（`@cost`）はディレクティブを使わない形に作り直す必要があるので v0.3 に延期 |
 | HTTP | `POST /graphql`（`application/json` のみ）、CORS、本文サイズの上限。開発用の `HeaderAuthenticator`（`X-Tenant-ID` / `X-User-ID` / `X-Roles` をそのまま信用する）と、本番用に差し替える `Authenticator` を用意する |
 | Introspection | スキーマに内部用の情報が無いので、そのまま返す。隠すのは `@defer` だけ。本番では無効 |
-| Playground | v0.1 は GraphiQL（CDN）。Vue 製は v0.4 |
+| Playground | v0.1 は GraphiQL（CDN）。v0.2 で Vue 製（`go:embed` で同梱、CDN なし）に置き換えた |
 | エラー | §11.3 のコードを追加。本番では内部エラーをマスクする |
 
 ### Config（v0.1）
@@ -1089,10 +1090,23 @@ v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分
 - `LoadEach`（保証範囲外であることを明示）、カスタムの取得元を持つオブジェクト型、`Unscoped` テーブル
 - `gqllite explain`: どの列・Batch がどの公開フィールドに流れるかの一覧（機微な列の間接公開の確認用。§10.4）
 
+### v0.2 の実装メモ（設計との差分）
+
+| 項目 | 実装 |
+|---|---|
+| `Unscoped` テーブル | `gqllite.NewUnscopedTable(r, name, pk, reason)`。理由は必須で、起動時に警告ログへ出す。テナントの条件は付けないが、**有効なスコープ（認証済み）は引き続き必要**。サンプルは全テナント共通の機種マスタ `models` と `Carrier.model` |
+| 引数付きの計算フィールド | `gqllite.Arg[T, V](name)` を `DeriveN` などの入力に使う。起動時に、スキーマの引数との対応（使わない引数・存在しない引数）と型（Nullable ならポインタ）を検証する。計画時に「ノード × 正規化した引数」ごとに依存の部分グラフを複製し、引数の値を定数ノードにする。**列と Batch 定義は複製しない**ので、引数の違うエイリアスも取得は 1 回、Batch 呼び出しも 1 回にまとまる（キーに引数が入る）。リレーションのキーは引数に依存できない。サンプルは `distanceKm(lat, lng)`・`etaTo(lat, lng)` |
+| `LoadEach` | `maxKeys=1` の Batch として実装した（GroupKey・タイムアウト・エラーの扱いは Batch と同じ）。キーの数だけ呼ばれるので起動時に警告し、並列数は `DBConcurrency` で抑える。サンプルは `Pilot.licenseStatus`（`licensing` サービス） |
+| `gqllite explain` | `Engine.Explain()` と `cmd/server -explain`。公開フィールドごとに、流れ込む列・Batch・LoadEach・引数・必要なロールと、列から公開フィールドへの逆引き（R6）を出す。サンプルの結果は golden ファイル（`example/carrier/graph/testdata/explain.golden`）で固定し、機微な列が ADMIN 向けのフィールドにしか流れないことをテストする |
+| コード生成 | `gqllite gen -schema ... -pkg ... -o ...`（`gqllite/gen`）で型名・フィールド名の定数を生成する（R1）。`DeriveRow` 用の専用入力型の生成はやめ、**`DeriveStruct[T, In, R]`** にした。入力を Go の構造体で受け取り、フィールドの数・型・名前（列の Go フィールド名か `gqllite:"Name"` タグ）を起動時に照合する。コード生成なしで 5 個以上の入力を型付きで扱える（R7） |
+| デバッグ表示 | `Config.DebugEnabled`（開発用の設定でのみ有効）のとき、`X-Gqllite-Debug: 1` のリクエストに `extensions.debug` を付ける。段階ごとの時間（parse・plan・execute・assemble）、階層ごとの取得と Batch、発行した SQL と所要時間（`sqlrepo.WithTrace`。`Memory` は同じ意味の SQL を表示）、計画の ObjectSet、警告（同じ階層で LoadEach が何度も呼ばれたなど） |
+| Vue 製 Playground | `playground/`（Vue 3・Vite・CodeMirror 6・cm6-graphql）。ビルド結果を `gqllite/playground/dist` にコミットし、`go:embed` で同梱する。`{PlaygroundPath}/config.json` がエンドポイント・上限・初期ヘッダーを返す。CSP で外部スクリプトを禁止。機能: タブ、コレクション（フォルダ）、履歴、環境と `{{変数}}` の置換（秘密の値はエクスポートしない）、スキーマ補完、Explorer、Docs、検索できるレスポンスツリー、前回との差分、深さ・エイリアス数とサーバー上限の比較、cURL / fetch の出力、インポート／エクスポート（gqllite 形式と Postman v2.1）、Debug タブ |
+| v0.1 設計書 §16 との差分 | 状態の保存は Pinia / Dexie ではなく `localStorage`（レスポンス本文は保存しない）。TypeScript 型の生成プレビューは作っていない。CI で `npm ci && npm run build` を実行し、コミット済みの dist と一致することを確かめる |
+| 未実装 | カスタムの取得元を持つオブジェクト型（v0.3 へ）、要約エラー（R4）、null 伝播で消える枝の取得の省略（R5） |
+
 ### v0.3 以降
 
-- Union / Interface、フィルタ、コスト分析、Persisted Query、OpenTelemetry（v0.3）
-- Vue 製 Playground と SQL・段のデバッグ表示（v0.4）
+- Union / Interface、フィルタ、コスト分析、Persisted Query、OpenTelemetry、カスタムの取得元を持つオブジェクト型（v0.3）
 
 ### PR #1 のプロトタイプからの移行
 
@@ -1131,14 +1145,14 @@ v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分
 
 | # | 論点 | 現状の判断と、残るリスク |
 |---|---|---|
-| R1 | フィールド名の文字列（`c.Field("canDispatch", ...)`）は起動時にしか検査できない | v0.2 でフィールド名の定数を生成する。それまでは起動時エラーで検出する（本番に出る前に CI の起動テストで止まる） |
+| R1 | フィールド名の文字列（`c.Field("canDispatch", ...)`）は起動時にしか検査できない | **v0.2 で対応**: `gqllite gen` が定数を生成する（`schema.Carrier.CanDispatch`）。それまでは起動時エラーで検出する（本番に出る前に CI の起動テストで止まる） |
 | R2 | `Col` のセレクタからフィールドを特定する方法 | ゼロ値の `*T` に対してセレクタを呼び、返ってきたポインタを `reflect` のフィールドのアドレスと比べる（`unsafe` は不要）。設計時に試作プログラムで、埋め込み構造体の探索と、フィールド以外を指すセレクタの拒否を確認した。埋め込み構造体とその先頭フィールドは同じアドレスになるため、**アドレスに加えて型も一致すること**を条件にする必要がある。セレクタが毎回同じフィールドを返すこと（条件分岐しないこと）は前提とし、検証はしない |
 | R3 | `db` タグを持つ構造体を `domain` に置くと、ドメインが DB の列名を知ることになる | 指示どおり `db` タグを唯一の情報源にした。ドメインと DB の列名を切り離したい場合は、列定義だけを持つ `store` パッケージに構造体を分けてもよい（gqllite 側の変更は不要）。どちらにするかはアプリケーションの判断 |
 | R4 | Batch 全体が失敗すると、行の数だけエラーが出る（20 行なら 20 件） | GraphQL の仕様（path ごとのエラー）に従った。エラー件数の上限と、要約エラー（`extensions.affectedPaths`）を v0.2 で検討する |
 | R5 | レスポンスを最後に組み立てるので、null 伝播で消える枝の下も取得する | エラー時だけの無駄なので v0.1 では許容する。必要になれば「Non-Null の失敗が確定した ObjectSet の子を、次の階層で取得しない」最適化を入れる（計画は変えずに ExecState 側で判定できる） |
-| R6 | 機微な列を、広く公開される計算の入力に使うと間接的に漏れる | フレームワークでは防げない（§10.4）。v0.2 の `gqllite explain` で、列から公開フィールドへの流れを確認できるようにする |
-| R7 | `DeriveN` の上限が 4 個 | 5 個以上は `DeriveRow`（実行時の検査）か、v0.2 の生成した入力型を使う。上限を 6 個程度まで増やすかは実装時に判断する |
-| R8 | スコープの無い共有マスタ（国コードなど） | v0.1 では登録できない。`Unscoped("理由")` を明示的な例外として v0.2 で検討する（監査ログに残す） |
+| R6 | 機微な列を、広く公開される計算の入力に使うと間接的に漏れる | フレームワークでは防げない（§10.4）。**v0.2 で対応**: `gqllite explain` の逆引きで確認し、golden ファイルで変更をレビューに出す |
+| R7 | `DeriveN` の上限が 4 個 | 5 個以上は `DeriveRow`（実行時の検査）か、**v0.2 の `DeriveStruct`**（起動時に構造体と照合）を使う |
+| R8 | スコープの無い共有マスタ（国コードなど） | **v0.2 で対応**: `NewUnscopedTable(..., reason)`。理由を起動ログに出し、`explain` にも表示する |
 | R9 | `Lookup` の引数（ID は文字列）から K への変換 | v0.1 は `string` / `int64` のみ。`"01"` と `1` のように、MySQL では同じ値として比較されるが Go のキーとしては違うものの扱いは、変換後の K で比較することで解消する |
 | R10 | 計画のキャッシュ | v0.1 は AST だけをキャッシュし、計画はリクエストごとに作る。計画は変数（`@skip`・`first`）とフィールド認可（主体）に依存するので、キャッシュするにはキーの設計が必要 |
 | R11 | 業務関数の純粋性はフレームワークでは検査できない | 規約とレビューで担保する。panic だけは recover する |
