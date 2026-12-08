@@ -30,6 +30,7 @@ import (
 	"github.com/aq35/gqllite-lab/example/carrier/fixture"
 	"github.com/aq35/gqllite-lab/example/carrier/graph"
 	"github.com/aq35/gqllite-lab/gqllite"
+	"github.com/aq35/gqllite-lab/gqllite/jwtauth"
 	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
 )
 
@@ -110,11 +111,40 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	h := gqllite.NewHandler(eng, gqllite.HeaderAuthenticator(), logger)
+	auth, err := authenticator(logger)
+	if err != nil {
+		return err
+	}
+	h := gqllite.NewHandler(eng, auth, logger)
 
 	logger.Info("listening", "addr", addr, "endpoint", cfg.EndpointPath, "playground", cfg.PlaygroundEnabled)
 	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
 	return srv.ListenAndServe()
+}
+
+// authenticator は JWT の設定があれば jwtauth を、無ければ開発用のヘッダー認証を使う。
+// GQLLITE_ENV=production でヘッダー認証のまま起動することはできない（テナントを偽装できるため）。
+//
+//	GQLLITE_JWT_ISSUER, GQLLITE_JWT_AUDIENCE（必須）
+//	GQLLITE_JWT_JWKS_URL または GQLLITE_JWT_HMAC_SECRET
+//	GQLLITE_JWT_TENANT_CLAIM, GQLLITE_JWT_ROLES_CLAIM（省略時 tenant_id, roles）
+func authenticator(logger *slog.Logger) (gqllite.Authenticator, error) {
+	iss := os.Getenv("GQLLITE_JWT_ISSUER")
+	if iss == "" {
+		if os.Getenv("GQLLITE_ENV") == "production" {
+			return nil, fmt.Errorf("production requires JWT authentication: set GQLLITE_JWT_ISSUER, GQLLITE_JWT_AUDIENCE and GQLLITE_JWT_JWKS_URL")
+		}
+		logger.Warn("using HeaderAuthenticator (development only: X-Tenant-ID is trusted as is)")
+		return gqllite.HeaderAuthenticator(), nil
+	}
+	return jwtauth.New(jwtauth.Config{
+		Issuer:      iss,
+		Audience:    os.Getenv("GQLLITE_JWT_AUDIENCE"),
+		JWKSURL:     os.Getenv("GQLLITE_JWT_JWKS_URL"),
+		HMACSecret:  []byte(os.Getenv("GQLLITE_JWT_HMAC_SECRET")),
+		TenantClaim: os.Getenv("GQLLITE_JWT_TENANT_CLAIM"),
+		RolesClaim:  os.Getenv("GQLLITE_JWT_ROLES_CLAIM"),
+	})
 }
 
 // newEngine はサンプルのエンジンを作る（外部サービスは偽物）。store が nil なら空のメモリ実装を使う。
