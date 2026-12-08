@@ -1,39 +1,45 @@
 # gqllite 設計書
 
-> Query 専用・gqlgen 非依存の GraphQL サーバーフレームワーク（Go）＋スキーマ駆動ジェネレータ＋Vue 製 Playground
+> Query 専用・gqlgen 非依存の GraphQL 実行エンジン（Go / MySQL 8.0）
+> 公開スキーマは純粋な API 契約。フィールドの依存関係（DAG）から不変の取得計画を組み立て、必要最小限の I/O と純粋な業務処理を実行する。
 
 | 項目 | 内容 |
 |---|---|
-| ステータス | Draft v0.1 |
-| 対象 | Go 1.23+ / PostgreSQL（第一対象）, MySQL 8, SQLite 3.25+ |
+| ステータス | Draft v0.2（設計確定版。実装は v0.1 マイルストーンで行う） |
+| 対象 | Go 1.25+ / MySQL 8.0 / sqlx |
 | 最終更新 | 2026-12-08 |
+
+### 改訂履歴
+
+| 版 | 内容 |
+|---|---|
+| v0.1 | スキーマにディレクティブ（`@table` `@dbColumn` `@batchLoader` `@requires` など）を埋め込む方式。PR #1 のプロトタイプ（`internal/gqllite`）はこの方式で実装されている |
+| **v0.2** | **方式を転換**。公開スキーマにはマッピングを書かない。マッピング・依存・計算・バッチは Go コードで宣言的に登録する。業務処理は値だけを受け取る純粋関数にする。取得計画とレスポンス計画を分離する。v0.1 の ADR-2 / ADR-6 / ADR-7 と §5（ディレクティブ仕様）・§6（ジェネレータ）は廃止（§2 で明示） |
 
 ---
 
 ## 目次
 
 0. [概要・ゴール・非ゴール](#0-概要ゴール非ゴール)
-1. [設計判断（ADR）](#1-設計判断adr)
-2. [全体アーキテクチャ](#2-全体アーキテクチャ)
-3. [ユースケース一覧と実現手段](#3-ユースケース一覧と実現手段)
-4. [「スキーマ／Config／コード」の三分割](#4-スキーマconfigコードの三分割)
-5. [スキーマ仕様（ディレクティブ）](#5-スキーマ仕様ディレクティブ)
-6. [ジェネレータ設計](#6-ジェネレータ設計)
-7. [実行エンジン設計](#7-実行エンジン設計)
-8. [DB マッピングと SQL 生成](#8-db-マッピングと-sql-生成)
-9. [ページネーション](#9-ページネーション)
-10. [認証・認可](#10-認証認可)
-11. [セキュリティ（DoS 対策）](#11-セキュリティdos-対策)
-12. [エラー仕様](#12-エラー仕様)
-13. [可観測性](#13-可観測性)
-14. [Introspection](#14-introspection)
-15. [HTTP トランスポート](#15-http-トランスポート)
-16. [Playground（Vue）](#16-playgroundvue)
-17. [Config 仕様](#17-config-仕様)
-18. [テスト戦略](#18-テスト戦略)
-19. [ロードマップ](#19-ロードマップ)
-20. [未決事項](#20-未決事項)
-21. [付録 A：サンプルスキーマ全文](#付録-aサンプルスキーマ全文)
+1. [設計原則](#1-設計原則)
+2. [設計判断（ADR）](#2-設計判断adr)
+3. [レイヤー構成と依存方向](#3-レイヤー構成と依存方向)
+4. [公開スキーマ（契約）](#4-公開スキーマ契約)
+5. [Go による宣言的登録 API](#5-go-による宣言的登録-api)
+6. [依存データと部分取得の安全性](#6-依存データと部分取得の安全性)
+7. [取得計画（FetchPlan）とレスポンス計画（ResponsePlan）](#7-取得計画fetchplanとレスポンス計画responseplan)
+8. [バッチ実行](#8-バッチ実行)
+9. [SQL リポジトリ（sqlrepo）](#9-sql-リポジトリsqlrepo)
+10. [認可](#10-認可)
+11. [エラーと null 伝播](#11-エラーと-null-伝播)
+12. [具体例：Carrier](#12-具体例carrier)
+13. [変更影響シナリオ](#13-変更影響シナリオ)
+14. [保証の分類](#14-保証の分類)
+15. [未対応の機能と拒否する条件](#15-未対応の機能と拒否する条件)
+16. [負荷制限・HTTP・Introspection・Playground・Config](#16-負荷制限httpintrospectionplaygroundconfig)
+17. [テスト方針](#17-テスト方針)
+18. [ロードマップ](#18-ロードマップ)
+19. [自己レビューと未解決事項](#19-自己レビューと未解決事項)
 
 ---
 
@@ -41,955 +47,1083 @@
 
 ### 0.1 目的
 
-読み取り専用 API（BFF・管理画面・ダッシュボード・公開データ API）を、**スキーマを書くだけで N+1 なし・安全・観測可能**な状態で提供する。gqlgen が苦手とする「DB アクセス層の自動化」「生成速度」「手書きコードとの衝突」を解消する。
+読み取り専用の API（BFF・管理画面・ダッシュボード）を、次の性質を保ったまま提供する。
+
+- **契約と実装の分離**: 公開スキーマ・業務ロジック・DB マッピング・マイグレーションを、互いに影響させずに変更できる
+- **N+1 が構造的に起きない**: I/O の回数は、データ件数ではなくクエリの形で決まる
+- **部分取得による誤判定が起きない**: 業務ロジックは、宣言した入力値だけを受け取る
+- **行スコープ（テナント）の付け忘れが起きない**: 自動 SQL は、スコープが無いと組み立てられない
+
+gqllite の中心は「フィールドの依存関係を解決し、必要なデータ取得と業務処理を実行する仕組み」である。自動 SQL 生成は、その仕組みに接続する**標準の取得方法の 1 つ**にすぎない。
 
 ### 0.2 ゴール
 
 | # | ゴール | 測定可能な基準 |
 |---|---|---|
-| G1 | スキーマ 1 箇所で完結 | 外部 YAML（gqlgen.yml 相当）不要。生成設定は CLI フラグのみ |
-| G2 | N+1 ゼロを構造的に保証 | 任意クエリの SQL 発行数 ≤ `深さ × リレーション種類数`。テストで回数をアサート可能 |
-| G3 | 高速な生成 | 100 型規模のスキーマで生成 < 1 秒（`go/packages` 不使用） |
-| G4 | 実行時リフレクションなし | 生成コードは静的ディスパッチ（switch）のみ |
-| G5 | 型不一致はコンパイルエラー | スキーマと Go 構造体の不整合はジェネレータの lint か `go build` で検出 |
-| G6 | 本番安全なデフォルト | `mode: production` で introspection / playground / 詳細エラーはすべて OFF |
-| G7 | Postman 並みの Playground | タブ・コレクション・環境変数・履歴・SQL デバッグ表示 |
+| G1 | 公開スキーマが純粋な契約である | `.graphqls` に gqllite 独自のディレクティブが 1 つも無い |
+| G2 | 層ごとに独立して変更できる | §13 の 4 シナリオで、修正箇所が想定した層に閉じる |
+| G3 | N+1 なし | 1 リクエストの I/O 回数 ≤ Σ(階層ごとの「取得ソース数 × 依存の段数」)。件数を変えても I/O 回数が変わらないことをテストで確認する |
+| G4 | 部分取得の安全性 | 業務関数は部分的に埋まった構造体を受け取らない。宣言していない入力は、コンパイル時（`DeriveN`）か実行時（`Row[T]`）に必ず拒否される |
+| G5 | 行スコープの強制 | 自動 SQL は、lookup・一覧・リレーション・COUNT・ページングのすべてに `tenant_id = ?` が入る。スコープが無ければ I/O を 1 回も行わない |
+| G6 | 本番で安全な既定値 | Introspection・Playground・詳細エラーは既定で OFF |
 
 ### 0.3 非ゴール
 
-- Mutation / Subscription（パース段階で `OPERATION_NOT_SUPPORTED` を返す）
-- Apollo Federation / Schema Stitching
-- `@defer` / `@stream`（v1 範囲外。将来検討）
-- 任意の ORM との統合（SQL 生成は自前。`database/sql` 互換ドライバのみ想定）
+- Mutation / Subscription / Federation
+- DDL の実行、マイグレーションの管理（形式・履歴に一切依存しない）
+- 業務条件を書くための独自の式言語・ディレクティブ
+- 任意の Go コードや直接 SQL の安全性の保証（§10.4）
+- `@defer` / `@stream`
 
 ---
 
-## 1. 設計判断（ADR）
+## 1. 設計原則
 
-| ID | 判断 | 理由 | 却下した代替案 |
+| # | 原則 | 帰結 |
+|---|---|---|
+| P1 | **公開スキーマは契約** | `.graphqls` には型・フィールド・引数・Null 許容性・説明・`@deprecated` だけを書く。DB 名・依存関係・権限を書かない |
+| P2 | **登録は Go コードで、型付きで** | マッピング・依存・計算・バッチ・権限は Go の登録 API で宣言する。スキーマとの対応（フィールド名・型）は起動時に検証し、同じ情報を二箇所に必ず書く形にはしない |
+| P3 | **業務ロジックは値を受け取る純粋関数** | `func CanDispatch(status Status, battery int) bool` のように書く。gqllite も DB も import しない。部分的に埋まった `*Carrier` は渡さない |
+| P4 | **I/O 層は GraphQL を知らない** | SQL リポジトリは「テーブル・列のリスト・条件・スコープ」で行を引くだけ。外部サービスは「キーの集合 → 結果の map」を返すだけ |
+| P5 | **計画は不変、実行状態は分離** | 1 リクエストにつき不変の FetchPlan / ResponsePlan を作り、実行時の値は別の ExecState に置く。I/O は「要求の登録 → 一括実行 → 結果の補完」の順で、明示的に進める |
+| P6 | **最小の抽象** | 新しい概念は §12 の具体例を安全に実現するのに必要なものだけにする：`Value[T,V]`（列・計算・バッチ取得の共通表現）、`Table[T]`、`Object[T]`（スキーマ型との対応）、リレーション、`Row[T]` |
+
+---
+
+## 2. 設計判断（ADR）
+
+v0.1 からの変更点を含めて、すべての判断をここにまとめる。「廃止」は v0.2 では採用しないもの。
+
+| ID | 状態 | 判断 | 理由 |
 |---|---|---|---|
-| ADR-1 | **レベル単位（幅優先）実行**で DataLoader を flush する | 待ち時間ゼロ・バッチ境界が決定的・SQL 回数が予測可能 | 時間待ち方式（`wait_ms`）: レイテンシ増・非決定的 |
-| ADR-2 | 生成設定はスキーマのディレクティブと CLI フラグのみ | 二重管理の排除 | gqlgen.yml 方式 |
-| ADR-3 | パーサ／バリデータは v1 で `vektah/gqlparser/v2` を **内部 interface の背後で**利用し、v2 で自前実装に差し替え可能にする | 仕様準拠の検証済み実装を流用して早く立ち上げる。gqlparser は gqlgen 本体ではなく独立ライブラリ | 最初から自前: 工数大・仕様バグのリスク |
-| ADR-4 | 生成コードは interface と実行コードのみ。ユーザーのファイルには一切触れない | gqlgen の resolver.go 再生成による衝突の解消 | resolver スタブ生成・マージ |
-| ADR-5 | 設定を「スキーマ／Config／コード（Options）」の三つに分ける | 認証関数や DB ハンドルは YAML に書けないため | スキーマと Config の二分割 |
-| ADR-6 | ジェネレータは `go/parser` で `@goModel` の参照先パッケージだけを構文解析する（型チェックなし） | `go/packages` の読み込みが gqlgen の遅さの主因 | `go/packages` + `go/types` |
-| ADR-7 | 内部用ディレクティブは introspection と公開 SDL から必ず除外する | DB カラム名・ロール名の漏洩防止 | 公開する: 情報漏洩 |
-| ADR-8 | `@auth` を付けられるのは Nullable フィールドだけ（lint でエラー） | 拒否時の null が親に伝播して親ごと消える事故を防ぐ | 実行時警告のみ |
+| ADR-1 | **維持（改訂）** | 階層ごとの幅優先実行。各階層で「要求の登録 → 一括実行 → 結果の補完」を明示的に回す。タイマーも goroutine の待機状態の監視（v0.1 §7.3 の「アイドル検知」）も使わない | 決定的でテストしやすい。業務コードからローダーを動的に呼ばせないので、待機状態を検知する必要がない |
+| ADR-2 | **廃止 → ADR-9 で置換** | ~~生成設定はスキーマのディレクティブと CLI フラグのみ~~ | ディレクティブを使うと公開契約に DB の都合が混ざり、introspection からの漏洩対策も必要になる |
+| ADR-3 | 維持 | パースと検証は `vektah/gqlparser/v2` | 仕様に準拠した実装を流用する |
+| ADR-4 | **改訂** | コード生成は**任意の拡張**（v0.2 以降）。リゾルバの雛形は生成しない。登録コードは人が書く | 生成なしでも、`DeriveN` の型パラメータでコンパイル時の安全性を得られる（§6.2） |
+| ADR-5 | **改訂** | 分割は「公開スキーマ / Go 登録 / 業務ロジック / I/O（リポジトリ・サービス）/ Config」 | §3 |
+| ADR-6 | **廃止** | ~~`go/parser` で `@goModel` の参照先を解析~~ | 起動時に `db` タグをリフレクションで読む方式に置き換える（§6.4） |
+| ADR-7 | **廃止** | ~~内部ディレクティブを introspection から除外~~ | 内部ディレクティブそのものが無くなった。実行エンジンが対応していない `@defer` だけを隠す |
+| ADR-8 | 維持（移動） | フィールド認可（ロール制限）を付けられるのは Nullable なフィールドだけ。起動時に検証する | 拒否時の null が親に伝播して、親ごと消える事故を防ぐ |
+| ADR-9 | **新規** | マッピング・依存・計算・バッチ・フィールド認可は **Go の宣言的登録 API** で行う。スキーマへの内部ディレクティブの埋め込みは原則として行わない | P1・P2。型付きの Go コードなら、コンパイラと IDE の補完が効く |
+| ADR-10 | **新規** | 業務ロジックは値だけを受け取る純粋関数。DB テーブルの構造体（部分取得されたもの）を業務ロジックに渡すことを禁止する | ゼロ値による誤判定（未取得の `Battery` が 0 に見える）を防ぐ |
+| ADR-11 | **新規** | DB の列名はドメイン構造体の `db` タグを**唯一の情報源**とする。起動時に許可リスト（ホワイトリスト）を作り、SQL に使える列をそこに限定する | 列名を二重に管理しない。識別子の注入を防ぐ |
+| ADR-12 | **新規** | SQL リポジトリ（`gqllite/sqlrepo`）は sqlx だけに依存し、gqllite 本体・GraphQL の概念を import しない | P4。リポジトリを GraphQL 以外からも使える |
+| ADR-13 | **新規** | 取得計画（FetchPlan）とレスポンス計画（ResponsePlan）を分ける。計画は不変、実行状態（ExecState）は別。レスポンスは全階層の取得が終わってから組み立てる | 取得の共有と、エイリアス・path・null 伝播の独立性を両立する（§7） |
+| ADR-14 | **新規** | 行スコープの値は、有効なスコープが無いと SQL の仕様（QuerySpec）を作れない型で渡す。スコープが異なる要求はバッチを共有しない | G5 |
+| ADR-15 | **新規** | カスタム取得は `func(ctx, BatchRequest[K]) (BatchResult[K,V], error)` の一括 API に限る。単一対象の処理は v0.1 では提供しない | 保証範囲を単純にする（§8.7） |
+| ADR-16 | **新規（v0.1 の記述を訂正）** | v0.1 の対象 DB は **MySQL 8.0 のみ**。v0.1 設計書の「PostgreSQL が第一対象」は撤回する | 実際の運用先とプロトタイプに合わせる |
 
 ---
 
-## 2. 全体アーキテクチャ
+## 3. レイヤー構成と依存方向
 
-### 2.1 リポジトリ構成
-
-```
-gqllite-lab/
-├── cmd/gqllite/              # CLI: generate / check / sdl / watch
-├── gqllite/                  # ランタイム（ユーザーが import する公開パッケージ）
-│   ├── server.go             # http.Handler, Options
-│   ├── config.go             # Config 構造体・読み込み・プリセット
-│   ├── schema/               # コンパイル済みスキーマ表現
-│   ├── parse/                # パーサ／バリデータの抽象（ADR-3）
-│   ├── cache/                # AST / 検証結果の LRU キャッシュ
-│   ├── limits/               # 深さ・エイリアス・コスト・トークン数
-│   ├── exec/                 # プランナ・レベル単位実行・null 伝播・レスポンス生成
-│   ├── loader/               # バッチローダー基盤
-│   ├── sqlgen/               # SQL ビルダー（方言: postgres / mysql / sqlite）
-│   ├── auth/                 # Principal, @auth 判定
-│   ├── gqlerr/               # エラー型・コード・マスキング
-│   ├── introspection/        # __schema / __type
-│   ├── observe/              # 構造化ログ・OTel・debug 拡張
-│   └── playground/           # go:embed 済みの Vue ビルド成果物
-├── internal/codegen/         # ジェネレータ本体
-├── playground/               # Vue 3 ソース（Vite）
-├── examples/drone/           # サンプル（付録 A のスキーマ）
-└── docs/
-```
-
-### 2.2 リクエスト処理フロー
+### 3.1 パッケージと import の規則
 
 ```
-HTTP Request
-  │
-  ├─[15] トランスポート      メソッド/Content-Type 判定, body サイズ上限, CORS
-  ├─[10] 認証               Options.Authenticator → Principal を ctx に格納
-  ├─[11] Persisted Query    APQ ハッシュ解決 / allowlist 照合
-  ├─[7]  パース             キャッシュ参照（キー: sha256(query)）→ ミスならパース（トークン数上限）
-  ├─[7]  検証               仕様検証（キャッシュ済み）, Mutation/Subscription 拒否
-  ├─[11] 静的制限           深さ → エイリアス → コスト（変数適用後）
-  ├─[14] Introspection 判定 無効時は __schema/__type を拒否
-  ├─[7]  プラン             @skip/@include 評価, フィールド収集, SQL カラム計画
-  ├─[7]  実行               レベル単位実行, ローダー flush, 認可, null 伝播
-  ├─[12] エラー整形          マスキング, extensions.code 付与
-  ├─[13] 観測               アクセスログ, スロークエリ WARN, debug 拡張
-  ▼
-HTTP Response
+アプリケーション側                                     gqllite 側
+──────────────────────────────────                 ─────────────────────────────
+schema/*.graphqls   公開スキーマ（契約）
+                                                    gqllite/scope     Tenant 型のみ（依存なし）
+domain/             構造体（db タグ）+ 純粋関数          gqllite/sqlrepo   sqlx + scope（GraphQL を知らない）
+  └ import: 標準ライブラリのみ                          gqllite           実行エンジン（gqlparser, sqlrepo, scope）
+eta/ telemetry/     外部サービスのクライアント            gqllite/gqltest   テスト用ヘルパ
+  └ import: 標準ライブラリ, HTTP クライアント
+graph/              登録コード（唯一の接着層）
+  └ import: gqllite, domain, eta, ...
+cmd/server/         起動処理
 ```
+
+| パッケージ | 知っていること | 知らないこと（import 禁止） |
+|---|---|---|
+| `domain` | 業務上の型と規則、`db` タグ | gqllite, sqlx, GraphQL |
+| `eta` などのサービスクライアント | 外部 API | gqllite, GraphQL |
+| `gqllite/sqlrepo` | テーブル名・列名・条件・スコープ、MySQL 8.0 の SQL | GraphQL, gqllite 本体, ドメイン型 |
+| `gqllite` | スキーマ、登録、計画、実行 | DDL、マイグレーション |
+| `graph` | 上記すべての対応関係 | — |
+
+`domain` と `sqlrepo` が gqllite 本体を import しないことは、CI で `go list -deps` を使って検査する（§17）。
+
+### 3.2 誰が何を所有するか
+
+| 情報 | 唯一の置き場所 | 参照する側 |
+|---|---|---|
+| 公開フィールド名・型・Null 許容性・引数 | `.graphqls` | 登録コード（名前の文字列だけ。型は起動時に照合） |
+| DB の列名 | `domain` の構造体の `db` タグ | `Col` トークン（Go のフィールドを経由して参照） |
+| テーブル名・主キー・スコープ列 | 登録コード（`NewTable`） | sqlrepo |
+| 計算・業務ルール | `domain` の純粋関数 | 登録コード（`DeriveN`） |
+| 依存関係 | 登録コード（`DeriveN` / `Batch` の引数） | 計画器 |
+| 閾値・環境差分 | Config | 実行エンジン |
+| DB の構造 | マイグレーションツール（gqllite の外） | — |
 
 ---
 
-## 3. ユースケース一覧と実現手段
+## 4. 公開スキーマ（契約）
 
-| カテゴリ | ユースケース | 実現手段 | 該当章 | Phase |
+- 書くもの: `type Query`, Object, Enum, Scalar, Input, 説明文、`@deprecated`、Connection 型
+- 書かないもの: テーブル名・列名・依存関係・権限・ローダー名（gqllite 独自のディレクティブは**定義しない**）
+- Connection 型（`XxxConnection` / `XxxEdge` / `PageInfo`）は**手書きする**。v0.1 の「`@paginate` から自動生成」は廃止する（公開契約を、生成された型ではなく人が書いた形で固定するため）
+- `Mutation` / `Subscription` があれば起動時にエラー
+
+説明文には DB の列名や内部サービス名を書かない（introspection で公開されるため。PR #1 のテストで実際に見つかった漏洩）。
+
+---
+
+## 5. Go による宣言的登録 API
+
+### 5.1 中心となる概念は `Value[T, V]`
+
+`Value[T, V]` は「型 `T` のオブジェクト 1 件につき、型 `V` の値が 1 つ決まる」ことを表す。取得方法の違い（列・計算・外部取得）を同じ型で扱うのが要点で、これにより取得方法を差し替えても、それを使う計算や公開フィールドに影響が出ない（§13 シナリオ 4）。
+
+| 作り方 | 意味 | 解決方法のパターン |
+|---|---|---|
+| `Col(sel)` | DB の列 | ① DB の値をそのまま返す |
+| `Derive1..4(inputs..., fn)` / `Derive1E..4E` | 純粋関数による計算（E 版は error も返せる） | ② 複数の値から計算、③ 業務ルールで判定 |
+| `DeriveRow(requires, fn)` | 入力が 5 個以上の計算（実行時に検査） | ②③ |
+| `Batch(name, key, fn)` | 外部サービス・集計 SQL などの一括取得 | ④ 外部 API・複数テーブルの集計 |
+| `Must(v)` | `Maybe[V]`（結果が無いことがある値）を、無ければエラーにする | ④ の結果を ②③ の入力にするとき |
+
+公開フィールドとの結び付けは `Object[T].Field(name, value)` で行う。**値（Value）と公開フィールドは別のもの**で、1 つの値を複数のフィールドに公開することも（名前変更の移行期間など）、公開せずに計算の入力にだけ使うこともできる。
+
+### 5.2 API の骨格（v0.1）
+
+```go
+package gqllite
+
+// ---- 値 ----
+type Value[T, V any] interface{ Bindable[T]; /* 非公開メソッド */ }
+
+type Column[T, V any] struct{ /* 列名（db タグから解決）、変換関数 */ }
+
+// Col は構造体フィールドのセレクタから列トークンを作る。列名は db タグから読む。
+// 例: Col(func(c *domain.Carrier) *int { return &c.Battery })
+func Col[T, V any](sel func(*T) *V) Column[T, V]
+
+func Derive1[T, A, R any](a Value[T, A], fn func(A) R) Value[T, R]
+func Derive2[T, A, B, R any](a Value[T, A], b Value[T, B], fn func(A, B) R) Value[T, R]
+func Derive3[T, A, B, C, R any](a Value[T, A], b Value[T, B], c Value[T, C], fn func(A, B, C) R) Value[T, R]
+func Derive4[...]
+func Derive2E[T, A, B, R any](a Value[T, A], b Value[T, B], fn func(A, B) (R, error)) Value[T, R] // 1E〜4E も同様
+
+func DeriveRow[T, R any](requires []Input[T], fn func(Row[T]) (R, error)) Value[T, R]
+func Get[T, V any](r Row[T], v Value[T, V]) (V, error) // 宣言していない入力ならエラー
+
+type Maybe[V any] struct{ Val V; OK bool }
+
+func Batch[T any, K comparable, V any](
+    name string, key Value[T, K],
+    fn func(ctx context.Context, req BatchRequest[K]) (BatchResult[K, V], error),
+    opts ...BatchOption, // Timeout(d), MaxKeys(n)
+) Value[T, Maybe[V]]
+
+func Must[T, V any](v Value[T, Maybe[V]]) Value[T, V] // 結果が無ければ NOT_FOUND エラー
+
+// ---- テーブルとオブジェクト ----
+func NewTable[T any, K comparable](r *Registry, name string, pk Column[T, K], scope Column[T, string]) *Table[T]
+func Bind[T any](r *Registry, graphqlType string, t *Table[T]) *Object[T]
+func (o *Object[T]) Field(name string, v Bindable[T], opts ...FieldOption)
+
+// ---- リレーション（オブジェクトを返すフィールド）----
+func BelongsTo[T, C any, K comparable](fk Value[T, K], child *Table[C], key Column[C, K]) Bindable[T]
+func BelongsToOpt[T, C any, K comparable](fk Value[T, *K], child *Table[C], key Column[C, K]) Bindable[T]
+func HasMany[T, C any, K comparable](parentKey Value[T, K], child *Table[C], fk Column[C, K], opts ...ListOption) Bindable[T]
+
+// ---- Query 直下 ----
+func (r *Registry) Query() *Root
+func Lookup[T any, K comparable](t *Table[T], key Column[T, K], arg string) RootBindable
+func List[T any](t *Table[T], opts ...ListOption) RootBindable
+
+// ListOption: OrderBy(col.Desc(), ...), MaxFirst(n), DefaultFirst(n)
+// FieldOption: RequireRole("ADMIN")
+```
+
+Go のメソッドは型パラメータを持てないため、型を変換する操作（`DeriveN`・`Batch`・リレーション）はトップレベルの関数にしている。`Object[T].Field` が受け取るのは `Bindable[T]` なので、**別のテーブル型の値を誤って結び付けるとコンパイルエラー**になる。
+
+### 5.3 解決方法の 4 パターンと登録例
+
+```go
+// ① DB の値
+c.Field("name", carrierName)
+
+// ② 複数の値から計算（純粋関数）
+c.Field("displayName", gqllite.Derive2(carrierName, carrierCode, domain.DisplayName))
+
+// ③ 業務ルールで判定（純粋関数）
+c.Field("canDispatch", gqllite.Derive2(carrierStatus, carrierBattery, domain.CanDispatch))
+
+// ④ 外部サービスから一括取得
+c.Field("estimatedArrival", gqllite.Batch("eta.Estimate", etaQuery, etaAdapter(etaClient)))
+```
+
+複数テーブルの集計（例: 直近 30 日の飛行回数）も ④ として扱う。集計 SQL はアプリ側のリポジトリに書き、`Batch` の関数から呼ぶ。この場合、行スコープを守るのは利用者の責任になる（§10.4）。
+
+### 5.4 ディレクティブ方式との使い分け
+
+| 方式 | v0.2 の扱い | 理由 |
+|---|---|---|
+| Go 登録 | **唯一の方式** | 型検査、IDE 補完、リファクタリングが効く。公開契約を汚さない |
+| スキーマのディレクティブ | **使わない**（標準の `@deprecated` / `@specifiedBy` のみ） | 公開契約に DB の都合が混ざる。式言語を作らない方針（§0.3）にも反する |
+
+**二重管理の回避**: スキーマと Go の両方に書くのは「フィールド名の文字列」だけで、型・Null 許容性・引数は Go 側に書かない（起動時にスキーマと照合する）。フィールド名の文字列のずれは起動時に検出する（§14）。v0.2 では、スキーマからフィールド名の定数を生成し、名前のずれもコンパイル時に検出できるようにする予定（§18）。
+
+---
+
+## 6. 依存データと部分取得の安全性
+
+### 6.1 原則
+
+- 部分取得された `domain.Carrier` を業務ロジックに渡さない。gqllite は内部で `map[列名]値` を持つだけで、ドメイン構造体を実体化しない
+- 計算に必要な入力は、`DeriveN` の引数か `DeriveRow` の `requires` で宣言する。宣言から **SELECT する列**と**計算の順序**が決まる
+- クライアントが `status` や `battery` を選択していなくても、`canDispatch` が選択されていれば取得する。`canDispatch` 自体は DB の列として扱わない
+
+### 6.2 コンパイル時の安全性：`DeriveN`（v0.1）
+
+`Derive2(carrierStatus, carrierBattery, domain.CanDispatch)` の型は次のように決まる。
+
+```
+carrierStatus  : Column[Carrier, domain.Status]
+carrierBattery : Column[Carrier, int]
+CanDispatch    : func(domain.Status, int) bool
+→ Value[Carrier, bool]
+```
+
+- 業務関数は**宣言した値しか引数として受け取れない**ので、未宣言の入力に触れる手段が無い（コンパイル時に保証）
+- 入力の型や順序が合わなければコンパイルエラー
+- 入力を追加すると関数のシグネチャが変わるので、登録コードの修正漏れはコンパイルエラーになる
+
+コード生成なしで v0.1 からコンパイル時の安全性が得られることが、`DeriveN` を中心に据える理由である。引数は 4 個まで用意する。
+
+### 6.3 実行時の安全性：`Row[T]`（v0.1）
+
+入力が 5 個以上ある場合や、入力が条件によって変わる場合は `DeriveRow` を使う。
+
+```go
+gqllite.DeriveRow([]gqllite.Input[domain.Carrier]{carrierStatus, carrierBattery, carrierMaintDue},
+    func(r gqllite.Row[domain.Carrier]) (bool, error) {
+        st, err := gqllite.Get(r, carrierStatus) // 宣言済みなので値が返る
+        ...
+        _, err = gqllite.Get(r, carrierLat)      // 未宣言なので ErrUndeclaredInput
+    })
+```
+
+- `Row[T]` は宣言した入力の値だけを持つ。未宣言の入力を `Get` すると、**その場で `ErrUndeclaredInput` を返す**（値を推測しない・ゼロ値を返さない）
+- そのフィールドは INTERNAL エラーになり、開発モードではエラーメッセージに未宣言の入力名を含める
+- この種の宣言漏れは「フィールドを単独で選択した結果と、全フィールドを選択した結果が一致するか」を比べる自動テストで検出する（§17.2）
+
+### 6.4 型変換（MySQL ドライバ由来の型の吸収）
+
+列トークンは、作られた時点で **V の型に応じた変換関数**を持つ。sqlx の `MapScan` が返す値（`[]byte`・`int64`・`time.Time`・`nil`）はここで V に変換し、業務ロジックには届かせない。
+
+| V | 受け付ける DB の値 | NULL のとき |
+|---|---|---|
+| `string` や string を基にした型（`domain.Status` など） | `[]byte`, `string` | エラー（`UNEXPECTED_NULL`） |
+| `int`, `int32`, `int64` | `int64`, `[]byte`（数字） | エラー |
+| `float64` | `float64`, `[]byte` | エラー |
+| `bool` | `int64`（0/1）, `[]byte` | エラー |
+| `time.Time` | `time.Time`（DSN に `parseTime=true` が必須） | エラー |
+| `*X`（上記いずれか） | 同上 | `nil` |
+
+NULL になりうる列は `*X` で宣言する。NULL を受け付けない V で NULL を読むとエラーにし、ゼロ値を代わりに使うことはしない（ADR-10）。
+
+### 6.5 起動時の検証
+
+| 検証 | 内容 |
+|---|---|
+| 列の実在 | `Col` のセレクタが指すフィールドを、ゼロ値の `*T` に対してセレクタを呼んで返ってきたポインタの位置から特定する。そのフィールドに `db` タグがあり、`-` でないこと |
+| 許可リスト | テーブルごとに、`db` タグから「使ってよい列」の一覧を作り、sqlrepo に渡す。SQL に入る識別子はこの一覧に限られる |
+| 型の照合 | 公開フィールドの GraphQL の型と V が対応すること（§11.4）。Non-Null のフィールドに `Maybe[V]` や `*X` を結び付けたらエラー |
+| 依存グラフ | すべての Value をたどってトポロジカルソートし、循環があれば拒否する。`DeriveN` は生成済みの値しか引数に取れないので、通常の使い方では循環は**作れない**。この検査は、将来の前方参照（`Lazy`）やコード生成に備えた防御 |
+| 未登録・二重登録 | スキーマの全フィールドがちょうど 1 回ずつ結び付けられていること |
+| DB との照合（任意） | `VerifySchemaOnStartup: true` のとき、`information_schema.COLUMNS` を**読むだけ**で、列の実在と NULL 許容性を照合する（NOT NULL でない列を `*X` 以外で宣言していたら警告）。DDL は実行しない |
+
+### 6.6 依存先の種類
+
+依存先は DB の列に限らない。
+
+- 列 → 計算（`displayName`）
+- 計算 → 計算（`canDispatch` が `isLowBattery` という計算に依存、など）
+- 一括取得 → 計算（`Must(telemetryBattery)` → `canDispatch`）
+- 計算 → 一括取得のキー（`etaQuery` は id・lat・lng から作る複合キー）
+- 一括取得 → リレーションのキー（外部サービスが返したドック ID で `docks` を引く）
+
+これらはすべて同じ DAG に載り、計画器が段（ステージ）に分ける（§7.4）。
+
+---
+
+## 7. 取得計画（FetchPlan）とレスポンス計画（ResponsePlan）
+
+### 7.1 3 つの構造
+
+```
+QueryPlan（不変、リクエストごとに作る）
+├── ResponsePlan : 何をどこに書くか
+│     ResponseNode { responseKey, fieldName, path の部品, nullable, list,
+│                    source: (ObjectSetID, ValueID) または子 ObjectSet,
+│                    children[...] }
+└── FetchPlan    : 何をどう取るか
+      ObjectSet { ID, Table, Origin, Columns[], Stages[], Children[] }
+      Origin    = Lookup(key 列, 引数の値) | List(ページ条件) | Relation(親 ObjectSet, キー Value, ページ条件)
+      Stage     = 純粋計算の集合 | Batch 要求の集合（GroupKey 付き）
+
+ExecState（可変、実行中だけ存在）
+      ObjectSet ごとの行、行 × ValueID ごとの Result{値 | エラー | 結果なし}
+```
+
+- **FetchPlan は、レスポンス上の位置を知らない**。行と値を作るだけ
+- **ResponsePlan は、取得方法を知らない**。どの ObjectSet のどの Value を、どのキーで書くかだけを持つ
+- 計画は実行中に変更しない。エラーや null 伝播の状態は ExecState とレスポンス組み立て側にだけ置く
+
+### 7.2 計画の組み立て
+
+1. フィールドを収集する（フラグメントの展開、`@skip` / `@include` の評価、同じレスポンスキーの統合）
+2. 選択された各フィールドについて、結び付けられた Value を求め、その Value が依存するものを DAG から**推移的に**集める
+3. ObjectSet ごとに、必要な列を和集合にする：
+   `主キー ∪ 公開する列 ∪ 計算の入力の列 ∪ Batch キーの入力の列 ∪ リレーションのキー列 ∪ 並び順の列`
+   （スコープ列は WHERE 句にだけ使い、SELECT には含めない）
+4. 必要な Value を DAG の深さで**段（Stage）**に分ける：純粋計算は入力がそろった段で行い、Batch は「キーがそろった段」に置く
+5. 制限の検査（深さ・エイリアス・`first` の上限）とフィールド認可の判定。違反があれば I/O を 1 回も行わずにエラーを返す
+
+### 7.3 共有してよい条件・してはいけない条件
+
+**ObjectSet（行の集合）を共有する条件**: 次のすべてが一致すること。
+
+| 項目 | 例 |
+|---|---|
+| テーブル | `carriers` |
+| Origin の種類と親 | 同じ親 ObjectSet からの同じリレーション、または Query 直下の同じ lookup / list |
+| キーの値 | lookup の引数（型変換後の値で比較） |
+| ページ条件 | `first`・`after`（デコード後の値）・並び順 |
+| スコープ | リクエスト内で一定。ただし GroupKey には明示的に含める（§8.1） |
+
+共有したときは、必要な列を和集合にする。**列の違いは共有を妨げない**が、上の条件が 1 つでも違えば必ず別の ObjectSet にする。
+
+**レスポンスで別々に管理するもの**: 共有された ObjectSet を参照していても、ResponseNode ごとにエイリアス・返却位置・エラーの path・null 伝播を持つ。
+
+```graphql
+{
+  a: carrier(id: "1") { name }
+  b: carrier(id: "1") { canDispatch }
+  c: carrier(id: "1") { drones(first: 1) { nodes { name } } }
+  d: carrier(id: "1") { drones(first: 2) { nodes { name } } }
+}
+```
+
+| ObjectSet | 共有する ResponseNode | 列 |
+|---|---|---|
+| S1: carriers lookup id=1 | a, b, c, d | id, name, status, battery_pct |
+| S2: drones relation(S1, first=1) | c.drones | id, carrier_id, created_at, name |
+| S3: drones relation(S1, first=2) | d.drones | 同上（S2 と**別**：ページ条件が違う） |
+
+`b.canDispatch` が失敗しても、エラーの path は `["b","canDispatch"]` だけで、`a` には影響しない。
+
+### 7.4 多段解決（取得後に分かるキー）
+
+キーが別の取得結果から決まる場合は、段を分けて解決する。
+
+```
+Stage 0: SQL      carriers（id, lat, lng, ...）
+Stage 1: 純粋計算 etaQuery = (id, lat, lng)
+Stage 2: Batch    eta.Estimate(keys = 全行の etaQuery)
+Stage 3: 純粋計算 lateness = Derive2(Must(eta), slaDeadline, ...)
+次の階層: Relation docks（キー = Batch の結果）→ 次の階層の Stage 0 で SQL
+```
+
+段の数は登録内容から静的に決まる（データ件数には依存しない）。
+
+**実行時に型が決まるもの（Union / Interface）**は v0.1 では対応しない。v0.3 では「判別用の Value → 具体的な型ごとの子 ObjectSet」を次の段で作る形にし、ResponsePlan は具体的な型ごとに子ノードを持つ。この拡張は現在の構造（ObjectSet の Origin に「判別による分岐」を足す）で受け入れられる。
+
+### 7.5 実行の順序
+
+```
+for 階層 L = 1, 2, ...:
+    1. SQL     : この階層の ObjectSet を GroupKey でまとめて取得（並列、上限 DBConcurrency）
+    2. 段ごとに :
+         純粋計算 → 全行について実行（I/O なし）
+         Batch    → 全 ObjectSet・全行からキーを集めて重複を除き、GroupKey ごとに 1 回呼ぶ
+    3. 子のリレーションのキーを集め、次の階層の ObjectSet を作る
+すべての階層が終わったら:
+    4. ResponsePlan をたどって JSON を組み立て、null 伝播とエラー path を適用する
+```
+
+- 4 をまとめて最後に行うので、取得とレスポンスの関心が混ざらない
+- 代わりに、null 伝播で消える枝の下も取得してしまう（エラー時だけの無駄。§19 R5）
+
+---
+
+## 8. バッチ実行
+
+### 8.1 同じバッチにまとめる条件（GroupKey）
+
+GroupKey は、文字列を連結して作るのではなく、**比較可能な構造体**として作る（誤った共有を防ぐため）。
+
+| 種類 | GroupKey の要素 |
+|---|---|
+| SQL（lookup / BelongsTo / HasMany） | テーブル、キー列、Origin の種類、並び順、ページ条件（`first`・`after`）、スコープ |
+| SQL（Query 直下の一覧） | テーブル、並び順、ページ条件、スコープ |
+| SQL（COUNT） | テーブル、キー列、スコープ（カーソル条件は含めない） |
+| Batch | Batch の定義そのもの（登録時の同一性）、スコープ |
+
+- 同じ GroupKey の要求は、**キーを重複除去して和集合**にし、SQL の場合は**列も和集合**にする
+- エイリアス・親・レスポンス上の位置は GroupKey に含めない（共有してよいので）
+- 同じサービス関数を別々の `Batch` で登録した場合は別のグループになる（関数の比較はしない）
+
+### 8.2 キーと結果の対応
+
+```go
+type BatchRequest[K comparable] struct {
+    Keys      []K          // 重複除去済み。順序は保証しない
+    Scope     scope.Tenant // 行スコープ。サービスは必ず検索条件に使う
+    Principal *Principal   // 主体（サービス側で追加の判定に使う）
+}
+
+type BatchResult[K comparable, V any] struct {
+    Values map[K]V     // 結果があったキー
+    Errors map[K]error // キーごとの失敗
+}
+```
+
+- 結果は**キーで対応付ける**。配列の位置には依存しない
+- 要求していないキーが返ってきたら無視し、警告ログを出す（開発モードではエラーにする）
+
+### 8.3 結果なし・キーごとの失敗・全体の失敗
+
+| 状況 | 判定 | 値 | Nullable の公開フィールド | Non-Null の公開フィールド（`Must`） |
 |---|---|---|---|---|
-| ① 基本 | 単一・複数フィールド, 階層取得 | 生成された静的ディスパッチ | 6, 7 | 1 |
-| | 変数・エイリアス・Fragment | パーサ／バリデータ, フィールド収集 | 7 | 1 |
-| | `@include` / `@skip` | プラン時に評価 | 7 | 1 |
-| | Union / Interface | `__typename` 判定, Inline Fragment の型条件 | 7, 8 | 2 |
-| | カスタムスカラー | `@goType` + Marshal/Unmarshal interface | 5, 6 | 1 |
-| ② 性能 | N+1 防止（1:1 / N:1 / 1:N / N:N） | `@belongsTo` / `@hasMany` / `@manyToMany` + レベル単位 flush | 7, 8 | 2 |
-| | SELECT 句最適化 | プラン時に必要カラムと FK を計算 | 8 | 2 |
-| | AST キャッシュ | LRU（パース＋検証結果） | 7 | 1 |
-| | 兄弟フィールドの並列解決 | 同一レベル内でリゾルバを並列実行（上限付き） | 7 | 2 |
-| ③ ページング | カーソル（Keyset） | `@paginate` → Connection 自動生成 | 9 | 3 |
-| | 件数上限 | `min(@paginate.maxFirst, max_page_size)` | 9 | 3 |
-| ④ 認証認可 | ヘッダー連携 | `Options.Authenticator` | 10 | 4 |
-| | フィールド単位の認可 | `@auth` | 10 | 4 |
-| | CORS | Config `http.cors` | 15 | 1 |
-| ⑤ DoS 対策 | 深さ制限 | `limits.Depth` | 11 | 4 |
-| | エイリアス・複雑度制限 | `limits.Alias`, `@cost` + `limits.Cost` | 11 | 4 |
-| | Introspection の環境別制御 | Config `introspection_enabled` | 14 | 1 |
-| | Persisted Query / allowlist | Config `persisted_queries` | 11 | 5 |
-| ⑥ エラー・観測 | 部分成功 | null 伝播アルゴリズム | 7, 12 | 1 |
-| | エラーマスキング | `mask_internal_errors` | 12 | 1 |
-| | アクセスログ | 構造化 JSON ログ | 13 | 4 |
-| | トレーシング | OpenTelemetry | 13 | 5 |
-| ⑦ DX | Playground | Vue 製、go:embed で同梱 | 16 | 6 |
-| | 型不一致の検知 | 生成時 lint + コンパイルエラー | 6 | 1 |
-| | クライアント型生成 | TS 型 / Vue composable（任意） | 6 | 6 |
+| 結果なし | `Values` にも `Errors` にも無い | `Maybe{OK:false}` | `null`（エラーなし） | `NOT_FOUND` エラー → null 伝播 |
+| キーごとの失敗 | `Errors[k]` がある | エラー | `null` + エラー | エラー → null 伝播 |
+| 全体の失敗 | 関数が `error` を返す | 全キーがエラー | 行ごとに `null` + エラー | 行ごとにエラー → null 伝播 |
+| panic | recover する | 全キーがエラー（INTERNAL） | 同上 | 同上 |
+| タイムアウト | ctx の期限切れ | 全キーが `TIMEOUT` | 同上 | 同上 |
 
----
+失敗した値に依存する計算は実行しない（入力がそろわないため）。その計算を公開しているフィールドには、**元のエラーのコード**で、そのフィールドの path を付けたエラーを記録する。
 
-## 4. 「スキーマ／Config／コード」の三分割
+### 8.4 MySQL 8.0 固有の制約
 
-| 書く場所 | 判断基準 | 例 |
-|---|---|---|
-| **スキーマ（.graphqls）** | 「何が・どの型で・どこから取れるか」。デプロイ環境に依存しない契約とマッピング | 型, Null 許容, DB テーブル/カラム, リレーション, 必要ロール, フィールドコスト, ページ上限 |
-| **Config（YAML / 環境変数）** | 「どれだけ許すか・環境ごとに変えるか」。再ビルドなしで変更したい値 | 深さ上限, タイムアウト, Playground ON/OFF, CORS, ログ閾値 |
-| **コード（`gqllite.Options`）** | 「実行時のオブジェクト・関数」。YAML では表現できないもの | `*sql.DB`, Authenticator, Resolver 実装, Logger, カスタムスカラー実装 |
-
-```go
-srv := gqllite.New(generated.Schema, gqllite.Options{
-    Config:        cfg,                    // gqllite.LoadConfig("config.yaml")
-    DB:            db,                     // *sql.DB
-    Dialect:       sqlgen.Postgres,
-    Resolvers:     &resolvers.Root{...},   // 生成された interface を実装したもの
-    Authenticator: auth.JWT(jwtKeyFunc),   // func(*http.Request) (auth.Principal, error)
-    Logger:        slog.Default(),
-})
-http.Handle("/", srv)
-```
-
----
-
-## 5. スキーマ仕様（ディレクティブ）
-
-### 5.1 標準要素
-
-- `type Query { ... }` のみを書く。`Mutation` / `Subscription` があれば生成エラー
-- Object / Interface / Union / Enum / Input / Scalar はすべて利用できる
-- Connection / Edge / PageInfo は **書かない**（`@paginate` から自動生成。§9）
-
-### 5.2 ディレクティブ一覧
-
-すべて「内部用」で、introspection と公開 SDL からは除外される（ADR-7）。ジェネレータが定義を内蔵しているため、ユーザーが `directive @...` を宣言する必要はない（宣言してもよい。同一なら無視し、異なれば生成エラー）。
-
-```graphql
-# ---- Go マッピング ----
-directive @goModel(model: String!) on OBJECT | INPUT_OBJECT | INTERFACE | UNION | ENUM
-directive @goType(type: String!) on SCALAR
-directive @goField(name: String!) on FIELD_DEFINITION
-directive @resolver on FIELD_DEFINITION
-
-# ---- DB マッピング ----
-directive @table(name: String!, pk: [String!] = ["id"]) on OBJECT
-directive @dbColumn(name: String!) on FIELD_DEFINITION
-directive @belongsTo(fk: String!, references: String = "id") on FIELD_DEFINITION
-directive @hasMany(fk: String!, references: String = "id", orderBy: [String!] = ["id"]) on FIELD_DEFINITION
-directive @manyToMany(through: String!, fk: String!, otherFk: String!, orderBy: [String!] = ["id"]) on FIELD_DEFINITION
-directive @lookup(by: String = "id") on FIELD_DEFINITION
-directive @discriminator(column: String!) on INTERFACE | UNION
-directive @variant(value: String!) on OBJECT
-
-# ---- ページング・コスト・認可 ----
-directive @paginate(maxFirst: Int, defaultFirst: Int) on FIELD_DEFINITION
-directive @cost(value: Int = 1, multipliers: [String!], assumedSize: Int) on FIELD_DEFINITION
-directive @auth(roles: [String!]!) on FIELD_DEFINITION | OBJECT
-```
-
-### 5.3 各ディレクティブの仕様
-
-| ディレクティブ | 意味 | 制約（違反すると生成エラー） |
-|---|---|---|
-| `@goModel` | 既存の Go 型に対応付ける。省略時は `models_gen.go` に構造体を生成 | 参照先パッケージを `go/parser` で解析でき、型が存在すること |
-| `@goType` | スカラーの Go 型。型は `gqllite.Scalar` interface（`MarshalGQL` / `UnmarshalGQL`）を満たすか、組み込みアダプタがあること | 組み込みアダプタ: `time.Time`, `json.RawMessage`, `github.com/shopspring/decimal.Decimal` |
-| `@goField` | Go 構造体のフィールド名がスキーマと異なる場合に指定 | 指定したフィールドが存在すること |
-| `@resolver` | 必ずユーザー実装のリゾルバで解決する | — |
-| `@table` | この型が対応するテーブルと主キー | `@goModel` の構造体か生成構造体のどちらかであること |
-| `@dbColumn` | カラム名の上書き。省略時は `snake_case(fieldName)` | 親型が `@table` を持つこと |
-| `@belongsTo` | **自テーブル**に外部キーがある（N:1 / 1:1）。戻り値は単一オブジェクト | 戻り値の型が `@table` を持つこと。fk は自テーブルのカラム |
-| `@hasMany` | **相手テーブル**に外部キーがある（1:N）。戻り値はリストか Connection | 戻り値の要素型が `@table` を持つこと |
-| `@manyToMany` | 中間テーブル経由（N:N） | 同上 |
-| `@lookup` | Query 直下で主キー（または一意カラム）による 1 件取得を自動生成 | Query のフィールドで、引数名が `by` と一致すること |
-| `@discriminator` / `@variant` | 単一テーブル継承の Union / Interface を判別するカラムと値 | すべての実装型に `@variant` があること |
-| `@paginate` | Connection 型の自動生成とページ上限 | フィールドがリスト型であること（Connection に書き換えられる） |
-| `@cost` | 複雑度計算のコスト（§11.3） | multipliers に挙げた引数が Int 型であること |
-| `@auth` | 必要なロール（いずれか一つを持てばよい）。OBJECT に付けると、その型を返す全フィールドに適用 | **付けるフィールドは Nullable であること**（ADR-8） |
-
-### 5.4 フィールド解決の優先順位
-
-各フィールドは次の順に解決方法が決まる。どれにも当てはまらなければ生成エラー（解決方法のヒントを表示）。
-
-1. `@resolver` → ユーザー実装のリゾルバ
-2. `@belongsTo` / `@hasMany` / `@manyToMany` → 自動 SQL ＋ ローダー
-3. Query 直下の `@lookup` / `@paginate` → 自動 SQL
-4. `@goField` で指定した構造体フィールド、または名前が一致するフィールド（`speedKmh` → `SpeedKmh`。`ID` などの頭字語は正規化して比較）→ 直接参照
-5. 同名のメソッド `func (T) SpeedKmh() float64` → 呼び出し（`(ctx)` を受け取る、または `error` を返す形も可）
-
----
-
-## 6. ジェネレータ設計
-
-### 6.1 CLI
-
-```
-gqllite generate --schema "schema/**/*.graphqls" --out ./graph/generated --pkg generated [--ts ./web/src/gql] [--vue]
-gqllite check    --schema ...      # lint のみ（CI 向け）
-gqllite sdl      --schema ...      # 内部ディレクティブを除いた公開 SDL を出力
-gqllite watch    --schema ... ...  # ファイル監視して再生成（デバウンス 100ms）
-```
-
-`//go:generate gqllite generate ...` で呼び出す想定。設定ファイルは持たない（ADR-2）。
-
-### 6.2 処理パイプライン
-
-```
-.graphqls 群 ─► パース ─► マージ ─► ディレクティブ解釈 ─► Go 型解決（go/parser） ─► lint
-                                                                               │
-                         ┌─────────────────────────────────────────────────────┘
-                         ▼
-               中間表現（IR: Type / Field / Relation / Resolution）
-                         │
-       ┌─────────┬───────┼─────────┬──────────┬────────────┐
-       ▼         ▼       ▼         ▼          ▼            ▼
-   schema.go models.go resolvers.go exec.go  sql.go   public.graphqls (+ TS / Vue)
-```
-
-### 6.3 生成物
-
-| ファイル | 内容 |
+| 制約 | 対策 |
 |---|---|
-| `schema_gen.go` | コンパイル済みスキーマ（型表・フィールド表を Go のリテラルとして埋め込む。起動時のパースが不要） |
-| `models_gen.go` | `@goModel` のない Object / Input / Enum の構造体。Enum には `IsValid` / `MarshalGQL` / `UnmarshalGQL` |
-| `resolvers_gen.go` | 型ごとのリゾルバ interface（`@resolver` 付きフィールドと、自動解決できない root フィールドだけ） |
-| `exec_gen.go` | フィールドディスパッチ（`switch fieldName`）、引数のデコード、スカラーの直列化 |
-| `sql_gen.go` | テーブルのメタデータ、フィールド→カラム表、Scan 関数、リレーションごとのローダー定義 |
-| `public.graphqls` | 公開 SDL（introspection と同じ内容） |
-| `*.ts` / `use*.ts` | （任意）TypeScript 型、Vue composable |
+| `IN ()` は構文エラー | キーが 0 件なら SQL を発行せず、空の結果を返す |
+| プレースホルダの上限（65,535） | `BatchSize`（既定 500）ごとに分割する。分割しても `ROW_NUMBER()` の区切り（親）は 1 つの SQL に収まるので、結果は変わらない |
+| 親ごとのページング | `ROW_NUMBER() OVER (PARTITION BY fk ORDER BY ...)` で各親の `first+1` 件を 1 本の SQL で取る |
+| 並び順の一意性 | 並び順の最後に主キーを必ず補う（`created_at DESC, id DESC`） |
+| カーソル | 並び順の列の値（主キーを含む）を JSON にして Base64URL でエンコードする。`after` は、昇順・降順が混在しても正しくなるよう `(a < ?) OR (a = ? AND id < ?)` の形に展開する |
+| 日時 | DSN に `parseTime=true&loc=UTC`。カーソルの日時は `YYYY-MM-DD HH:MM:SS.ffffff`（UTC） |
+| JSON の組み立て | `JSON_ARRAYAGG` などは使わない。単純な SELECT と Go 側での対応付けのみ |
 
-#### 生成コードのイメージ
+### 8.5 タイムアウトとキャンセル
+
+- リクエスト全体: `QueryTimeout` 付きの `context.Context` を、すべての SQL と Batch に渡す
+- Batch ごと: `gqllite.Timeout(d)` を指定すると、その呼び出しだけ `context.WithTimeout` を重ねる
+- 期限切れになったら、その Batch のキーはすべて `TIMEOUT` になる。**ほかの取得の結果は捨てずに部分成功として返す**
+- クライアントが切断したら ctx がキャンセルされ、以降の段は実行しない
+- サービス側の責任: ctx を守ること（期限切れの後に結果を返しても、gqllite は使わない）
+
+### 8.6 スコープによる分離
+
+- GroupKey にスコープを含めるので、**スコープが違う要求は同じバッチに入らない**
+- v0.1 のバッチは 1 リクエストの中だけで作る（リクエストをまたいだ共有・キャッシュはしない）。将来リクエストをまたいで共有する場合も、スコープが GroupKey に入っていれば混ざらない
+- スコープが無いリクエストでは、Batch も SQL も実行せず、それらに依存するフィールドを `UNAUTHENTICATED` にする
+
+### 8.7 単一対象の処理（v0.1 では提供しない）
+
+v0.2 で `LoadEach(fn func(ctx, K) (V, error))` を検討する。提供する場合でも、次のものは **N+1 防止の保証範囲外**であることを明記する。
+
+- `LoadEach` で登録したフィールド（親の行数だけ呼ばれる。同時実行数は `DBConcurrency` で制限）
+- `Batch` の関数の中で、キーごとにループして I/O を行うもの
+- `Batch` の関数の中で、ほかのサービスを個別に呼ぶもの
+
+`LoadEach` を使う場合は、起動時に警告を出し、`gqllite explain`（v0.2）で一覧できるようにする。
+
+---
+
+## 9. SQL リポジトリ（sqlrepo）
+
+### 9.1 API
 
 ```go
-// Code generated by gqllite. DO NOT EDIT.
+package sqlrepo // 依存: sqlx, gqllite/scope のみ
 
-type QueryResolver interface {
-    Search(ctx context.Context, args QuerySearchArgs, sel gqllite.Selection) ([]SearchResult, error)
-}
+// Table は許可リスト付きのテーブル定義（gqllite が起動時に db タグから作って渡す）。
+func NewTable(name, pk, scopeCol string, allowed []string) (*Table, error)
 
-type CarrierResolver interface {
-    StatusLabel(ctx context.Context, obj *domain.Carrier) (string, error)
-}
+// QuerySpec は検証済みの取得条件。フィールドは非公開で、Table.Spec 経由でしか作れない。
+// スコープが無効、または許可リストに無い列を含むとエラーになる。
+func (t *Table) Spec(s scope.Tenant, columns []string) (*QuerySpec, error)
+func (q *QuerySpec) Columns() []string
+func (q *QuerySpec) WhereIn(col string, keys []any) *QuerySpec
+func (q *QuerySpec) OrderBy(o ...Order) *QuerySpec
+func (q *QuerySpec) After(vals []any) *QuerySpec
+func (q *QuerySpec) Limit(n int) *QuerySpec
+func (q *QuerySpec) PerPartition(col string, n int) *QuerySpec // ROW_NUMBER
 
-type ResolverRoot interface {
-    Query() QueryResolver
-    Carrier() CarrierResolver
-}
-
-// exec_gen.go（抜粋）
-func (e *executor) fieldCarrier(n *exec.Node, f *exec.Field, obj *domain.Carrier) {
-    switch f.Name {
-    case "id":
-        n.SetScalar(f, gqllite.MarshalID(obj.ID))
-    case "speedKmh":
-        n.SetScalar(f, gqllite.MarshalFloat(obj.SpeedKmh)) // フィールドが無ければコンパイルエラー（G5）
-    case "mountedDrone":
-        n.Defer(f, loaderCarrierMountedDrone, obj.DroneID) // レベル末尾で flush（§7）
-    case "statusLabel":
-        n.Resolve(f, func(ctx context.Context) (any, error) {
-            return e.r.Carrier().StatusLabel(ctx, obj)
-        })
-    case "__typename":
-        n.SetScalar(f, gqllite.MarshalString("Carrier"))
-    }
-}
+type Repo struct{ db *sqlx.DB; batchSize int }
+func (r *Repo) Fetch(ctx context.Context, q *QuerySpec) ([]map[string]any, error)        // 0 件ガード・分割・MapScan
+func (r *Repo) CountBy(ctx context.Context, q *QuerySpec, col string) (map[string]int64, error)
+func (r *Repo) Count(ctx context.Context, q *QuerySpec) (int64, error)
 ```
 
-### 6.4 lint ルール
+- GraphQL・フィールド・レスポンス・ドメイン型を一切知らない
+- 列名は文字列で受け取るが、許可リストで検証済みのものしか通らない。識別子はバッククォートで囲む
+- アプリケーションが自分で書くリポジトリ（集計など）は、この API を使っても使わなくてもよい。使わない場合、スコープの適用は利用者の責任になる（§10.4）
 
-| ID | ルール | 重大度 |
-|---|---|---|
-| L001 | `Mutation` / `Subscription` が定義されている | error |
-| L002 | フィールドの解決方法が決まらない（§5.4） | error |
-| L003 | `@auth` が non-null フィールドに付いている | error |
-| L004 | `@belongsTo` の fk が自テーブルに存在しない（`@goModel` 構造体にも対応フィールドがない） | error |
-| L005 | `@paginate` がリスト以外に付いている | error |
-| L006 | `@hasMany` のリストに `@paginate` も `@cost(assumedSize)` もない（無制限リスト） | warn |
-| L007 | 同じテーブルに対して異なる `@table` 型が pk 違いで定義されている | warn |
-| L008 | Union / Interface を DB で解決するのに `@discriminator` がない | error（`@resolver` があれば除外） |
-| L009 | 循環参照があり、すべての経路で `@cost` が 0 | warn |
-
-### 6.5 gqlgen との比較（差別化ポイント）
-
-| 観点 | gqlgen | gqllite |
-|---|---|---|
-| 設定 | スキーマ + gqlgen.yml | スキーマのみ |
-| 生成速度 | `go/packages` で遅い | `go/parser` のみ |
-| N+1 | dataloader を手書き | ディレクティブから自動生成 |
-| SELECT 最適化 | 手書き（`CollectFields`） | 自動 |
-| リゾルバファイル | 再生成で衝突しやすい | ユーザーのファイルに触れない |
-| 実行 | interface + 一部リフレクション | 静的ディスパッチ |
-| クライアント | 別ツールが必要 | TS 型 / Vue composable を任意で出力 |
-
----
-
-## 7. 実行エンジン設計
-
-### 7.1 キャッシュ
-
-- キー: `sha256(query)`。値: パース済み AST ＋検証結果 ＋静的解析結果（深さ・エイリアス数）
-- LRU（`ast_cache_size`）。検証エラーになったクエリもキャッシュする（DoS 的な再送への対策）
-- 変数に依存する処理（`@skip` / `@include`、コストの multiplier、SELECT カラム計画）は**キャッシュしない**。実行ごとに計算する
-
-### 7.2 プラン
-
-1. operation を選ぶ（`operationName`）。Query 以外なら `OPERATION_NOT_SUPPORTED`
-2. 変数を型変換・検証する（`BAD_USER_INPUT`）
-3. 静的制限: 深さ（キャッシュ値）→ エイリアス（キャッシュ値）→ コスト（変数を適用して計算）
-
-### 7.3 レベル単位実行（ADR-1）
-
-```
-type Node struct {        // レスポンスツリーの 1 オブジェクト
-    parent   *Node
-    typ      *schema.Object
-    value    any            // Go のオブジェクト
-    fields   []*Field       // 収集済みフィールド（@skip/@include, 型条件を適用済み）
-    out      []OutValue     // 出力（フィールド順を保持）
-    nulled   bool
-}
-
-frontier := []*Node{ root }
-for len(frontier) > 0 {
-    // Phase A: 収集と分類
-    for each node in frontier:
-        for each field in node.fields:
-            switch resolution(field):
-            case Direct:   node.SetScalar / 子 Node を作って next に追加
-            case Loader:   loader.Register(key) → pending に追加
-            case Resolver: resolvers に追加
-
-    // Phase B: ディスパッチ（並列）
-    errgroup(limit = resolver_concurrency):
-        - 全ローダーを flush（ローダー 1 種につき 1 クエリ。max_batch を超えたら分割）
-        - Resolver を並列実行
-
-    // Phase C: 値の補完
-    for each pending/resolved result:
-        completeValue(): 型チェック, スカラー直列化, リスト展開
-        オブジェクトなら子 Node を作って next に追加
-        エラーなら null 伝播（7.4）→ 消えた部分木は next から除外
-
-    frontier = next
-}
-```
-
-**SQL 発行数の上限**: レベル L で使われるローダーの種類数を k_L とすると、合計は Σ k_L × ⌈キー数 / max_batch⌉ になる。テストではこれをアサートする（§18）。
-
-#### カスタムリゾルバの中からローダーを呼ぶ場合
-
-`gqllite.Load(ctx, loader, key)` はブロッキング API として提供する。リゾルバの goroutine 数を数えておき、**実行中のリゾルバがすべてローダー待ちになった時点**で該当ローダーを flush する（待ち時間ゼロのアイドル検知）。時間待ちは使わない。
-
-### 7.4 null 伝播（部分成功）
-
-1. フィールドでエラーが起きたら `errors` に `{message, path, extensions.code}` を追加する
-2. そのフィールドが Nullable なら `null` を設定して終わり
-3. non-null なら親 Node を `nulled = true` にし、親フィールドについて 2 から繰り返す（root まで届いたら `data: null`）
-4. `nulled` になった Node の子孫は frontier から除外し、以降の SQL を発行しない
-
-### 7.5 タイムアウトとキャンセル
-
-- `query_timeout_sec` で `context.WithTimeout`。期限切れになったら、未解決のフィールドを `TIMEOUT` エラーにして部分結果を返す
-- クライアントが切断したら ctx をキャンセルし、DB クエリも中断する
-
-### 7.6 レスポンス直列化
-
-フィールド順を保持した出力ツリーを、自前の JSON ライタでストリーム書き出しする（`map` は使わない）。
-
----
-
-## 8. DB マッピングと SQL 生成
-
-### 8.1 SELECT カラム計画
-
-あるレベルで `@table` 型 T を取得するときに SELECT するカラムは、次の和集合になる。
-
-- 選択されたスカラーフィールドのカラム（`@dbColumn` か snake_case）
-- 主キー（常に）
-- 選択された `@belongsTo` の fk（子の取得に必要）
-- `@hasMany` の references カラム（通常は pk）
-- `@discriminator` カラム
-- `@resolver` フィールドが `@requires(columns: [...])` を持つ場合はそのカラム（§20 未決事項）
-
-**同じローダーへの複数の要求**（エイリアスなどで選択が異なる場合）は、カラムの和集合をとって 1 クエリにまとめる。
-
-### 8.2 リレーションごとの SQL（PostgreSQL の例）
-
-**@belongsTo（N:1）**: `Carrier.mountedDrone @belongsTo(fk: "drone_id")`
+### 9.2 生成する SQL
 
 ```sql
-SELECT id, name, battery FROM drones WHERE id = ANY($1)
+-- lookup / BelongsTo
+SELECT `id`, `name` FROM `carriers` WHERE `tenant_id` = ? AND `id` IN (?, ?)
+
+-- HasMany（ページングなし）
+SELECT ... FROM `pilots` WHERE `tenant_id` = ? AND `carrier_id` IN (...) ORDER BY `carrier_id`, `id`
+
+-- HasMany（親ごとのページング）
+SELECT `__t`.`id`, `__t`.`carrier_id`, `__t`.`created_at`, `__t`.`name` FROM (
+  SELECT `id`, `carrier_id`, `created_at`, `name`,
+         ROW_NUMBER() OVER (PARTITION BY `carrier_id` ORDER BY `created_at` DESC, `id` DESC) AS `__rn`
+  FROM `drones` WHERE `tenant_id` = ? AND `carrier_id` IN (...) [AND (カーソル条件)]
+) AS `__t` WHERE `__t`.`__rn` <= ? ORDER BY `__t`.`carrier_id`, `__t`.`__rn`
+
+-- Query 直下の一覧
+SELECT ... FROM `carriers` WHERE `tenant_id` = ? [AND (カーソル条件)] ORDER BY `created_at` DESC, `id` DESC LIMIT ?
+
+-- COUNT（totalCount）
+SELECT `carrier_id` AS `__key`, COUNT(*) AS `__count` FROM `drones`
+WHERE `tenant_id` = ? AND `carrier_id` IN (...) GROUP BY `carrier_id`
 ```
 
-**@hasMany（1:N、ページングなし）**: `Carrier.logs @hasMany(fk: "carrier_id")`
-
-```sql
-SELECT id, carrier_id, message FROM flight_logs WHERE carrier_id = ANY($1) ORDER BY carrier_id, id
-```
-
-**@hasMany ＋ @paginate（親ごとに first 件）**: 一番難しいケース。ウィンドウ関数を使う。
-
-```sql
-SELECT * FROM (
-  SELECT d.id, d.name, d.carrier_id,
-         ROW_NUMBER() OVER (PARTITION BY d.carrier_id ORDER BY d.id) AS __rn
-  FROM drones d
-  WHERE d.carrier_id = ANY($1)
-    AND (d.id) > ($2)              -- after カーソル（あれば）
-) t
-WHERE t.__rn <= $3                 -- first + 1（hasNextPage 判定用）
-ORDER BY t.carrier_id, t.__rn
-```
-
-`totalCount` が選択されている場合に限り、別クエリ `SELECT carrier_id, COUNT(*) ... GROUP BY carrier_id` を同じレベルで並列に発行する。
-
-**@manyToMany**:
-
-```sql
-SELECT j.carrier_id AS __parent, t.id, t.label
-FROM carrier_tags j JOIN tags t ON t.id = j.tag_id
-WHERE j.carrier_id = ANY($1)
-ORDER BY j.carrier_id, t.id
-```
-
-### 8.3 方言
-
-```go
-type Dialect interface {
-    Placeholder(i int) string            // $1 / ?
-    InList(col string, n int) string     // = ANY($1) / IN (?,?,?)
-    SupportsArrayParam() bool
-    QuoteIdent(s string) string
-}
-```
-
-MySQL / SQLite では `IN (?, ...)` を使い、`max_batch` で分割する。
-
-### 8.4 Union / Interface
-
-- 単一テーブル継承: `@discriminator(column: "kind")` と各型の `@variant(value: "...")` を使う。カラム計画は**全実装型が選択したカラムの和集合**
-- 複数テーブルにまたがる Union（例: 検索結果）は `@resolver` で解決する。返り値は `gqllite.Typed{TypeName, Value}`、またはモデルが `GQLTypeName() string` を実装する
-
-### 8.5 Root フィールドの自動解決とリゾルバ用ヘルパ
-
-- `@lookup`: `SELECT ... FROM t WHERE <by> = $1`（ローダー経由なので、同一レベルの複数 lookup もまとまる）
-- `@paginate`（root）: フィルタなしの Keyset 一覧
-- フィルタ付きの一覧などはリゾルバで実装する。そのためのヘルパを提供する:
-
-```go
-func (r *queryResolver) Carriers(ctx context.Context, args generated.QueryCarriersArgs, sel gqllite.Selection) (*gqllite.Page[domain.Carrier], error) {
-    q := sqlgen.SelectFor[domain.Carrier](sel)             // 必要カラムは計画済み
-    if args.Filter != nil && args.Filter.Status != nil {
-        q = q.Where("status = ?", *args.Filter.Status)
-    }
-    return gqllite.Paginate(ctx, r.db, q, args.PageArgs)   // Keyset ページング
-}
-```
+PR #1 のプロトタイプ（`internal/gqllite/sqlbuilder.go`）の SQL 組み立てとテストは、この API の内部実装として流用する。
 
 ---
 
-## 9. ページネーション
+## 10. 認可
 
-### 9.1 自動生成される型
+### 10.1 3 つの責任
 
-`drones(...): [Drone!]! @paginate` と書くと、次のように書き換えられる。
-
-```graphql
-drones(first: Int, after: String): DroneConnection!
-
-type DroneConnection { edges: [DroneEdge!]!  nodes: [Drone!]!  pageInfo: PageInfo!  totalCount: Int! }
-type DroneEdge       { cursor: String!  node: Drone! }
-type PageInfo        { hasNextPage: Boolean!  endCursor: String }
-```
-
-v1 は前方向のみ（`first` / `after`）。`last` / `before` は Phase 3 以降に検討する。
-
-### 9.2 件数上限
-
-- 実効上限 = `min(@paginate.maxFirst ?? ∞, config.max_page_size)`
-- `first` 省略時 = `@paginate.defaultFirst ?? config.default_page_size`
-- 上限を超えたら**エラー**（`BAD_USER_INPUT`）にする。黙って切り詰めるとクライアントのバグを隠すため。Config `page_size_overflow: error | clamp` で変更可能
-
-### 9.3 カーソル
-
-- 内容: `orderBy` カラムの値の組（Keyset）を JSON にして base64url でエンコード
-- `cursor_secret` が設定されていれば HMAC-SHA256 で署名し、改ざんされたカーソルは `BAD_USER_INPUT` にする
-- 不透明な値としてクライアントに渡す。フォーマットは非公開
-
----
-
-## 10. 認証・認可
-
-### 10.1 認証（コードで指定）
-
-```go
-type Principal interface {
-    Subject() string
-    HasRole(role string) bool
-}
-type Authenticator func(r *http.Request) (Principal, error)
-```
-
-- 返された Principal は ctx に格納され、`auth.From(ctx)` で取得できる
-- Authenticator がエラーを返した場合: Config `auth.reject_invalid_token: true` なら HTTP 401。false なら匿名として続行する（公開フィールドは取得可能）
-
-### 10.2 認可（`@auth`）
-
-- 判定はフィールドを解決する**前**に行う（拒否されたフィールドは SQL を発行しない）
-- 未認証なら `UNAUTHENTICATED`、ロールが足りなければ `FORBIDDEN`。値は null（Nullable のみ許可: ADR-8）
-- プラン時にも判定し、拒否されるフィールドのカラムは SELECT から外す
-- 拡張点として `Options.Authorizer func(ctx, field FieldInfo, p Principal) error` を用意し、ロール以外の判定（テナント境界など）を差し込めるようにする
-
----
-
-## 11. セキュリティ（DoS 対策）
-
-### 11.1 チェックの順序（安いものから）
-
-| 順 | チェック | 失敗時のコード | タイミング |
+| 層 | 問い | 誰が判定するか | 失敗したとき |
 |---|---|---|---|
-| 1 | body サイズ `max_request_body_bytes` | HTTP 413 | 読み込み時 |
-| 2 | バッチ配列の件数 `max_batch_operations` | `BAD_REQUEST` | 読み込み時 |
-| 3 | Persisted Query の照合 | `PERSISTED_QUERY_NOT_FOUND` / `PERSISTED_QUERY_NOT_ALLOWED` | パース前 |
-| 4 | トークン数 `max_tokens` | `GRAPHQL_PARSE_FAILED` | パース中 |
-| 5 | 深さ `max_query_depth` | `QUERY_TOO_DEEP` | キャッシュ |
-| 6 | エイリアス数 `max_aliases` | `TOO_MANY_ALIASES` | キャッシュ |
-| 7 | コスト `max_query_complexity` | `QUERY_TOO_COMPLEX` | 変数適用後 |
-| 8 | Introspection の可否 | `INTROSPECTION_DISABLED` | 検証後 |
-| 9 | 実行タイムアウト | `TIMEOUT` | 実行中 |
+| フィールド認可 | このフィールドを使ってよいか | gqllite（登録時の `RequireRole`）、**計画時**に判定 | `FORBIDDEN` / `UNAUTHENTICATED` + null。そのフィールドだけが必要とする値・列は計画から外す |
+| 行スコープ認可 | どの行・リソースを取得してよいか | 自動 SQL は gqllite + sqlrepo（型で強制）。カスタム取得はサービス（契約で要求） | 該当行が見えない（結果なし）。スコープが無ければ `UNAUTHENTICATED` |
+| 業務判断 | 取得した情報から何を判断するか | 業務の純粋関数（`CanDispatch` など） | 判断の結果として値を返す（認可エラーではない） |
 
-### 11.2 深さの定義
+`canDispatch` は**業務判断**であり、アクセス制御ではない。「出動指示を出してよいか」の権限は、Mutation を扱う別のシステムの責任である。
 
-フラグメントを展開した後のフィールドのネスト数。`__typename` は数えない。introspection の `ofType` のネストも数える（`ofType` 攻撃への対策）。
+### 10.2 自動 SQL の行スコープ
 
-### 11.3 コストの計算
+- `NewTable` の第 4 引数にスコープ列が必須。スコープ列の無いテーブルは登録できない（共有マスタ用の `Unscoped` は v0.2 で検討。§19 R8）
+- `sqlrepo.Table.Spec` は有効な `scope.Tenant` が無いと QuerySpec を作れない。lookup・一覧・リレーション・COUNT・ページングは、すべて QuerySpec を通る
+- 子テーブルにも、親とは独立にスコープ条件を付ける（親を経由した間接的な絞り込みに頼らない）
 
-```
-cost(selectionSet) = Σ cost(field)
-cost(field) = value(field) + mult(field) × cost(field.selectionSet)
+### 10.3 カスタム取得に渡すものと、サービスの契約
 
-value(field) = @cost.value ?? (スカラー: 0, オブジェクト: 1)
-mult(field)  = 次のうち最初に決まったもの
-               ① @cost.multipliers に挙げた引数の値の積
-               ② @paginate フィールドなら実効 first
-               ③ @cost.assumedSize
-               ④ リスト型なら config.default_list_size（既定 10）
-               ⑤ 1
-```
+gqllite が渡すもの: `BatchRequest.Scope`（テナント）、`BatchRequest.Principal`（主体・ロール）、期限付きの ctx。
 
-Playground では送信前に同じ計算をして表示する（§16）。
+サービス（`Batch` の関数）が守る契約:
 
-### 11.4 Persisted Query
+1. **スコープで絞り込む**: `Scope` に属さないキーは、結果なしとして扱う（エラーで存在を漏らさない）
+2. **キーで返す**: 要求したキーについてだけ、`Values` か `Errors` を返す
+3. **ctx を守る**: キャンセルされたら速やかに戻る
+4. **キーごとに I/O しない**: 一括で取得する（守らなければ N+1 になる。§8.7）
+5. **エラーの公開範囲**: クライアントに見せてよいエラーだけを `gqllite.NewError(code, msg)` で返す。それ以外はマスクされる
 
-| モード | 挙動 | 想定環境 |
-|---|---|---|
-| `off` | 任意のクエリを受け付ける | 開発 |
-| `apq` | Apollo APQ 互換（`extensions.persistedQuery.sha256Hash`）。キャッシュ用途 | ステージング / 公開 API |
-| `allowlist` | 事前登録したハッシュのみ実行する。`gqllite persisted export` で `.graphql` ファイル群から生成 | 自社フロント専用の本番 |
+### 10.4 フレームワークが保護できないもの
+
+gqllite が行スコープを**保証**するのは、`sqlrepo` を通る自動 SQL だけである。次のものは保証しない（利用者の責任）。
+
+- `Batch` の関数の中で実行される任意の Go コード・直接 SQL・外部 API 呼び出し
+- 計算の結果が、機微な入力を間接的に公開してしまうこと（例: ADMIN 限定の列を、全員に公開される `displayName` の計算に使う）。フィールド認可は**公開するフィールド**に対する判定で、計算の入力として列を読むことは止めない
+- 業務関数が本当に純粋かどうか（グローバル状態や I/O を使っていないか）
+
+### 10.5 内部用の値と公開する値の分離
+
+- ExecState には、計算のために取得した値（`status`・`battery_pct` など）も入るが、レスポンスに書くのは **ResponsePlan にあるフィールドだけ**。行を丸ごと直列化する経路は無い
+- テストでは「レスポンスのキーの集合が、選択したフィールドの集合と完全に一致する」ことを確認する（§17.1）
 
 ---
 
-## 12. エラー仕様
+## 11. エラーと null 伝播
 
-### 12.1 レスポンス形式
+### 11.1 値のエラーから公開フィールドへ
 
-```json
-{
-  "data": { "carrier": { "id": "1", "secretCode": null } },
-  "errors": [{
-    "message": "forbidden",
-    "path": ["carrier", "secretCode"],
-    "locations": [{ "line": 3, "column": 5 }],
-    "extensions": { "code": "FORBIDDEN", "requestId": "01JF..." }
-  }]
-}
+```
+値のエラー（列の NULL・計算のエラー・Batch の失敗）
+  → その値に（推移的に）依存する値はすべて「入力なし」で失敗
+  → その値を公開している ResponseNode ごとに 1 件のエラー（その path・元のエラーコード）
+  → Nullable なら null。Non-Null なら、Nullable な祖先まで null を伝播
 ```
 
-### 12.2 コード一覧
+同じ失敗した値が複数のフィールドで公開されていれば、エラーは path ごとに 1 件ずつ記録する。
 
-| code | 意味 | ユーザーに見せるメッセージ |
-|---|---|---|
-| `GRAPHQL_PARSE_FAILED` | 構文エラー | そのまま |
-| `GRAPHQL_VALIDATION_FAILED` | 仕様検証エラー | そのまま |
-| `OPERATION_NOT_SUPPORTED` | Mutation / Subscription | そのまま |
-| `BAD_USER_INPUT` | 変数・引数・カーソルが不正 | そのまま |
-| `QUERY_TOO_DEEP` / `TOO_MANY_ALIASES` / `QUERY_TOO_COMPLEX` | 制限超過 | 上限値と実測値を含める |
-| `INTROSPECTION_DISABLED` | 本番での introspection | そのまま |
-| `PERSISTED_QUERY_NOT_FOUND` / `PERSISTED_QUERY_NOT_ALLOWED` | APQ / allowlist | そのまま |
-| `UNAUTHENTICATED` / `FORBIDDEN` | 認証・認可 | 固定文言 |
-| `TIMEOUT` | 実行タイムアウト | 固定文言 |
-| `INTERNAL_SERVER_ERROR` | それ以外すべて | **マスク対象** |
+### 11.2 null 伝播の規則
 
-### 12.3 マスキング
+- GraphQL の仕様どおり、Non-Null のフィールドが null になったら親を null にし、親も Non-Null ならさらに上へ伝播する。root まで届いたら `"data": null`
+- 伝播は ResponseNode ごとに独立している。共有された ObjectSet の失敗でも、伝播はそれぞれのレスポンス位置で計算する（§7.3 の例）
+- 兄弟フィールドの解決は続ける
 
-- リゾルバが返した error のうち `gqlerr.Public`（`gqlerr.New(code, msg)` で作ったもの）はそのまま返す
-- それ以外の error（DB エラーなど）は `mask_internal_errors: true` のとき `"internal error"` ＋ `requestId` に置き換え、元のエラーとスタックはログにだけ出す
-- `false`（開発）のときは `extensions.detail` に元のメッセージ、`extensions.stack` にスタックを付ける
-- リゾルバの panic は recover して `INTERNAL_SERVER_ERROR` にし、そのフィールドだけを失敗させる
+### 11.3 エラーコード
 
-### 12.4 HTTP ステータス
+v0.1 の §12 から引き継ぎ、次を追加する。
 
-GraphQL over HTTP 仕様に従う。
-
-- `Accept: application/graphql-response+json`: リクエストエラー（パース・検証・制限）は 400、実行時エラーを含む部分成功は 200
-- `Accept: application/json`（従来形式）: 常に 200（body サイズ超過の 413 と、認証拒否設定時の 401 を除く）
-
----
-
-## 13. 可観測性
-
-### 13.1 アクセスログ（1 リクエスト 1 行、JSON）
-
-```json
-{
-  "time": "2026-12-08T10:00:00Z", "level": "INFO", "msg": "graphql",
-  "request_id": "01JF...", "operation_name": "CarrierDetail", "operation_hash": "a1b2c3...",
-  "persisted": false, "cache_hit": true,
-  "depth": 4, "aliases": 2, "cost": 132,
-  "duration_ms": 18.4, "parse_ms": 0, "validate_ms": 0, "execute_ms": 17.9,
-  "sql_count": 3, "sql_ms": 12.1, "levels": 4,
-  "error_count": 1, "error_codes": ["FORBIDDEN"],
-  "subject": "user:42", "client_name": "web", "client_version": "1.4.0"
-}
-```
-
-- `duration_ms > slow_query_threshold_ms` のときは level=WARN にし、`query`（log_query_text が true の場合）を含める
-- 変数は `log_variables: false` が既定。true でも `log_redact_keys`（password, token など）はマスクする
-- `client_name` / `client_version` は `apollographql-client-name` 互換のヘッダーから取る
-
-### 13.2 OpenTelemetry
-
-- スパン: `graphql.request` → `graphql.parse` / `graphql.validate` / `graphql.execute` → `graphql.level[n]` → `db.query`（ローダー単位）
-- フィールド単位のスパンはコストが高いので既定で OFF（`tracing.field_spans`）
-
-### 13.3 デバッグ拡張（Playground 連携）
-
-`debug_enabled: true` かつリクエストヘッダー `X-Gqllite-Debug: 1` があるときだけ、レスポンスの `extensions.debug` に次を付ける。
-
-```json
-{
-  "timing": { "parse": 0.1, "validate": 0.2, "execute": 17.9 },
-  "levels": [
-    { "depth": 1, "ms": 3.2, "loaders": [{ "name": "Query.carrier@lookup", "keys": 1, "batches": 1, "ms": 2.9 }] },
-    { "depth": 2, "ms": 6.0, "loaders": [{ "name": "Carrier.drones@hasMany", "keys": 1, "batches": 1, "ms": 5.4 }],
-      "resolvers": [{ "path": "carrier.statusLabel", "ms": 0.4 }] }
-  ],
-  "sql": [
-    { "loader": "Carrier.drones@hasMany", "text": "SELECT ...", "args": 3, "rows": 11, "ms": 5.4 }
-  ],
-  "warnings": ["N+1 suspected: resolver Carrier.statusLabel called gqllite.Load 10 times in level 2"]
-}
-```
-
----
-
-## 14. Introspection
-
-- `__schema` / `__type` / `__typename` を仕様どおりに実装する。互換性は graphql-js の `getIntrospectionQuery()`（`includeDeprecated`, `specifiedByUrl`, `isRepeatable` を含む）の出力で検証する
-- 内部ディレクティブ（§5.2 のすべて）は `__schema.directives` と各要素の出力から除外する（ADR-7）
-- `introspection_enabled: false` のとき:
-  - `__schema` / `__type` を含むクエリは `INTROSPECTION_DISABLED`
-  - `__typename` は常に許可する（クライアントのキャッシュが壊れないように）
-- 公開 SDL は `sdl_endpoint_enabled: true` のとき `GET {endpoint}/sdl` で配信する。introspection とは独立した設定で、CI や社内ツールで使う想定。トークンで保護することもできる（`sdl_endpoint_token`）
-
----
-
-## 15. HTTP トランスポート
-
-| 項目 | 仕様 |
+| code | 意味 |
 |---|---|
-| POST | `Content-Type: application/json` のみ（CSRF の preflight を強制）。`application/graphql` は受け付けない |
-| GET | `?query=&variables=&operationName=&extensions=` に対応。Query 専用なので安全。`Cache-Control` は Config `get_cache_control` で指定（既定 `no-store`） |
-| バッチ | JSON 配列のリクエストに対応（上限 `max_batch_operations`、既定 1 ＝無効） |
-| 圧縮 | `Accept-Encoding: gzip` に対応 |
-| CORS | `http.cors`（許可するオリジン・ヘッダー・メソッド、`max_age`、`allow_credentials`）。オリジンの `*` と credentials の併用は起動時エラー |
-| ヘルスチェック | `GET /healthz`（Config で無効化可能） |
+| `UNEXPECTED_NULL` | NULL を受け付けない V の列が NULL だった（マスクされる。内部扱い） |
+| `NOT_FOUND` | `Must` / BelongsTo（Non-Null）の参照先が無い |
+| `UNDECLARED_INPUT` | `Row[T]` で未宣言の入力を読んだ（マスクされる。開発モードでは入力名を表示） |
+| `TIMEOUT` | 期限切れ |
+| `UNAUTHENTICATED` / `FORBIDDEN` | 認可 |
+| `INTERNAL_SERVER_ERROR` | それ以外（本番ではメッセージをマスク） |
 
----
+### 11.4 GraphQL の型と V の対応（起動時に検証）
 
-## 16. Playground（Vue）
-
-### 16.1 技術スタック
-
-| 用途 | 採用 |
+| GraphQL | 許可する V |
 |---|---|
-| フレームワーク | Vue 3（Composition API）+ TypeScript + Vite |
-| 状態管理 | Pinia |
-| エディタ | CodeMirror 6 + `cm6-graphql`（補完・検証・ホバー） |
-| GraphQL 処理 | `graphql`（graphql-js）: クライアント側でのパース・検証・コスト計算 |
-| 永続化 | IndexedDB（Dexie） |
-| UI | 自前の軽量コンポーネント（依存を減らしてバンドルを小さくする）。ダーク／ライト対応 |
-| 配信 | ビルド成果物を `gqllite/playground/dist` に置き `go:embed`。目標サイズ: gzip で 600KB 以下 |
-
-### 16.2 画面構成
-
-```
-┌───────────────────────────────────────────────────────────────────────────┐
-│ [Env: local ▾]  [Endpoint: http://localhost:8080/graphql]   ⚙  ☾          │
-├──────────────┬──────────────────────────────────┬─────────────────────────┤
-│ Collections  │ Tab1 │ Tab2 │ +                  │ Response │ Debug │ Docs │
-│ ▸ Carrier    │ ┌──────────────────────────────┐ │ 200 · 18ms · 2.1KB      │
-│   ・detail   │ │ query CarrierDetail($id:ID!) │ │ { "data": ... }         │
-│   ・list     │ │ { carrier(id:$id) { ... } }  │ │                         │
-│ History      │ └──────────────────────────────┘ │ ── Debug ──             │
-│ Explorer     │ [Variables] [Headers] [Settings] │ L1 ▇ 3.2ms (1 SQL)      │
-│  ☐ carrier   │ depth 4 · cost 132/500 · ▶ Run   │ L2 ▇▇ 6.0ms (1 SQL)     │
-└──────────────┴──────────────────────────────────┴─────────────────────────┘
-```
-
-### 16.3 機能一覧
-
-| 分類 | 機能 | Phase |
-|---|---|---|
-| 基本（GraphiQL 相当） | スキーマ連動の補完・エラー表示・整形、Docs ブラウザ、変数・ヘッダーの編集、複数 operation の選択実行 | 6a |
-| | Explorer（スキーマツリーのチェックボックスでクエリを組み立てる。必須引数は変数として自動追加） | 6a |
-| Postman 相当 | タブ（未保存の状態も保持）、コレクション（フォルダ・並び替え・複製）、履歴（検索・再実行） | 6b |
-| | 環境（local / stg / prod）ごとのエンドポイントと変数。`{{token}}` をヘッダー・変数内で展開。秘密値はマスク表示し、エクスポートから除外 | 6b |
-| | インポート／エクスポート（独自 JSON、Postman Collection v2.1 の GraphQL リクエスト）、cURL / fetch コード生成 | 6b |
-| | レスポンス情報（ステータス・時間・サイズ）、JSON ツリー表示・検索・コピー | 6b |
-| gqllite 独自 | 送信前の深さ・コスト表示（上限との比較、超過時は警告） | 6c |
-| | Debug タブ: レベル別ウォーターフォール、SQL 一覧（整形表示）、ローダーのバッチ数、N+1 の疑い警告 | 6c |
-| | 前回のレスポンスとの diff、性能の比較 | 6c |
-| | 生成済み TS 型 / Vue composable のプレビュー | 6c |
-
-### 16.4 サーバーとの連携
-
-- サーバーは `index.html` の配信時に `window.__GQLLITE__ = { endpoint, debugAvailable, version }` を埋め込む
-- スキーマは introspection で取得する。introspection が無効なら SDL エンドポイントを試し、それも無効なら手動で SDL を読み込む
-- CSP: `default-src 'self'`。外部 CDN は使わない（オフライン環境でも動く）
-- `playground_enabled: false` のときはルート自体を登録しない（404）
+| `String` | string を基にした型 |
+| `Int` | `int`, `int32`, `int64`（範囲は実行時に検査） |
+| `Float` | `float32`, `float64` |
+| `Boolean` | `bool` |
+| `ID` | string を基にした型, `int64` |
+| Enum | string を基にした型（値の妥当性は実行時に検査） |
+| `DateTime`（カスタムスカラー） | `time.Time`（スカラーの変換関数を `r.Scalar("DateTime", ...)` で登録） |
+| Nullable な型 | 上記、またはそのポインタ、または `Maybe[上記]` |
+| Non-Null な型 | 上記のみ（ポインタ・`Maybe` は起動時エラー） |
 
 ---
 
-## 17. Config 仕様
+## 12. 具体例：Carrier
 
-### 17.1 読み込みの優先順位
-
-`組み込み既定値 < mode プリセット < YAML ファイル < 環境変数 < Options（コード）`
-
-環境変数名: `GQLLITE_` ＋ 大文字スネークケースのパス（例: `GQLLITE_LIMITS_MAX_QUERY_DEPTH=8`、`GQLLITE_HTTP_CORS_ALLOWED_ORIGINS=a,b`）。
-
-### 17.2 mode プリセット
-
-| 項目 | development | production |
-|---|---|---|
-| playground_enabled | true | false |
-| introspection_enabled | true | false |
-| debug_enabled | true | false |
-| mask_internal_errors | false | true |
-| log_query_text | true | false |
-| persisted_queries | off | off（allowlist を推奨） |
-
-起動時に、production で上の安全設定が上書きされていたら WARN ログを出す。
-
-### 17.3 全項目
-
-```yaml
-mode: production                     # development | production
-
-server:
-  endpoint_path: /graphql
-  playground_enabled: false
-  playground_path: /playground
-  introspection_enabled: false
-  sdl_endpoint_enabled: false
-  sdl_endpoint_token: ""
-  debug_enabled: false
-  healthz_enabled: true
-
-http:
-  max_request_body_bytes: 1048576
-  max_batch_operations: 1
-  get_enabled: true
-  get_cache_control: "no-store"
-  cors:
-    allowed_origins: []
-    allowed_headers: ["Content-Type", "Authorization"]
-    allowed_methods: ["GET", "POST", "OPTIONS"]
-    allow_credentials: false
-    max_age_sec: 600
-
-limits:
-  max_tokens: 5000
-  max_query_depth: 10
-  max_aliases: 15
-  max_query_complexity: 1000
-  default_list_size: 10
-  query_timeout_sec: 10
-
-pagination:
-  default_page_size: 20
-  max_page_size: 100
-  page_size_overflow: error          # error | clamp
-  cursor_secret: ""                  # 空なら署名しない
-
-execution:
-  ast_cache_size: 1000
-  loader_max_batch: 500
-  resolver_concurrency: 16           # 1 リクエスト内のリゾルバ並列数
-  db_concurrency: 4                  # 1 リクエスト内の同時 SQL 数
-
-persisted_queries:
-  mode: off                          # off | apq | allowlist
-  allowlist_path: ""
-  apq_cache_size: 10000
-
-auth:
-  reject_invalid_token: true
-
-errors:
-  mask_internal_errors: true
-
-observability:
-  slow_query_threshold_ms: 500
-  log_query_text: false
-  log_variables: false
-  log_redact_keys: ["password", "token", "secret", "authorization"]
-  tracing:
-    enabled: false
-    field_spans: false
-```
-
-注意: 以前の設計にあった `dataloader_wait_ms` は ADR-1 により**廃止**した。
-
-### 17.4 起動時の検証
-
-- 範囲外の値（0 以下の上限など）はエラーにする
-- `max_page_size` が、スキーマ上のどの `@paginate.maxFirst` よりも小さい場合は INFO で知らせる（実効値がどう決まるかの通知）
-- CORS で `*` と credentials を併用していればエラー
-
----
-
-## 18. テスト戦略
-
-| 層 | 手法 |
-|---|---|
-| パーサ／検証 | graphql-js / gqlparser のテストベクタを流用。`go test -fuzz` でパーサをファジング |
-| Introspection | graphql-js で生成した期待値とのゴールデン比較 |
-| ジェネレータ | `testdata/*.graphqls` → 生成コードのゴールデンテスト ＋ 生成物の `go build` ＋ lint の期待エラー |
-| 実行エンジン | null 伝播・部分成功・`@skip` / `@include`・Fragment の表駆動テスト |
-| SQL | testcontainers（PostgreSQL / MySQL）と SQLite で実際に実行。**SQL 発行回数のアサート**ヘルパを提供する: `gqltest.AssertSQLCount(t, srv, query, 3)` |
-| セキュリティ | 深さ・コスト・エイリアス攻撃クエリ集、ofType 攻撃、巨大 body |
-| E2E | Playwright で Playground（補完・実行・コレクション保存・Debug 表示） |
-| ベンチマーク | gqlgen と同一スキーマ・同一データで比較（レイテンシ p50 / p99、アロケーション、SQL 数） |
-
----
-
-## 19. ロードマップ
-
-| Phase | 内容 | 完了条件 |
-|---|---|---|
-| 1 | パース／検証の抽象、キャッシュ、静的ディスパッチの実行エンジン（DB なし）、null 伝播、エラー／マスキング、introspection、HTTP・CORS、ジェネレータ v1（`@goModel` / `@goType` / `@goField` / `@resolver`） | 手書きリゾルバだけのサンプルが動き、introspection のゴールデンテストに通る |
-| 2 | レベル単位実行 ＋ ローダー、`@table` / `@dbColumn` / `@belongsTo` / `@hasMany` / `@manyToMany` / `@lookup`、SELECT 最適化、Union / Interface | examples/drone で SQL 回数のアサートが通る |
-| 3 | `@paginate`、Connection 自動生成、親ごとのページング（ウィンドウ関数）、カーソル署名 | 3 方言で E2E が通る |
-| 4 | `@auth`、深さ・エイリアス・`@cost`、アクセスログ | セキュリティテスト集が通る |
-| 5 | Persisted Query（APQ / allowlist）、OpenTelemetry、debug 拡張 | — |
-| 6a/b/c | Playground（基本 → Postman 相当 → 独自機能）、TS / Vue 出力 | Playwright の E2E が通る |
-
----
-
-## 20. 未決事項
-
-| # | 論点 | 現時点の案 |
-|---|---|---|
-| Q1 | `@resolver` フィールドが必要とするカラムの宣言 | `@requires(columns: ["status", "updated_at"])` を追加する |
-| Q2 | root 一覧のフィルタを自動生成するか | v1 はリゾルバ＋ `sqlgen.SelectFor` ヘルパのみ。将来 `@filter` を検討 |
-| Q3 | 双方向ページング（`last` / `before`） | Phase 3 以降 |
-| Q4 | パーサを自前実装に置き換える時期 | ADR-3 の interface を維持し、ベンチマーク結果を見て判断 |
-| Q5 | `totalCount` のコスト | 選択されたときだけ COUNT を発行。`@cost` で重みを付ける |
-| Q6 | 複数 DB / 外部 API のローダー | `loader.Define(name, func(ctx, keys) ...)` で汎用ローダーを登録し、`@batch(loader: "name", key: "...")` で使う案 |
-| Q7 | Playground を単独アプリ（デスクトップ / 独立 Web）としても配布するか | v1 は埋め込みのみ |
-
----
-
-## 付録 A：サンプルスキーマ全文
+### 12.1 公開スキーマ
 
 ```graphql
-scalar DateTime @goType(type: "time.Time")
-scalar Decimal  @goType(type: "github.com/shopspring/decimal.Decimal")
-
-enum CarrierStatus { ACTIVE MAINTENANCE RETIRED }
+scalar DateTime
 
 type Query {
-  carrier(id: ID!): Carrier @lookup
-  carriers(status: CarrierStatus): [Carrier!]! @paginate(maxFirst: 50) @resolver
-  drone(id: ID!): Drone @lookup
-  search(text: String!): [SearchResult!]! @resolver @cost(value: 5, assumedSize: 20)
+  carrier(id: ID!): Carrier
+  carriers(first: Int, after: String): CarrierConnection!
 }
 
-type Carrier @goModel(model: "example.com/drone/domain.Carrier") @table(name: "carriers") {
+type Carrier {
   id: ID!
   name: String!
-  status: CarrierStatus!
-  speedKmh: Float! @dbColumn(name: "speed_kmh")
-  payloadKg: Decimal!
-  createdAt: DateTime!
-  mountedDrone: Drone @belongsTo(fk: "drone_id")
-  drones: [Drone!]! @hasMany(fk: "carrier_id", orderBy: ["id"]) @paginate(maxFirst: 100)
-  tags: [Tag!]! @manyToMany(through: "carrier_tags", fk: "carrier_id", otherFk: "tag_id") @cost(assumedSize: 10)
-  statusLabel: String! @resolver
-  internalSecretCode: String @auth(roles: ["ADMIN"])
+  "表示名（名前とコード）"
+  displayName: String!
+  "出動可能か（稼働中かつバッテリー 30% 以上）"
+  canDispatch: Boolean!
+  "到着予定時刻。予測できない場合は null"
+  estimatedArrival: DateTime
 }
 
-type Drone @table(name: "drones") {
-  id: ID!
-  name: String!
-  battery: Int!
-  carrier: Carrier @belongsTo(fk: "carrier_id")
-}
-
-type Tag @table(name: "tags") {
-  id: ID!
-  label: String!
-}
-
-union SearchResult = Carrier | Drone
+type CarrierConnection { edges: [CarrierEdge!]! nodes: [Carrier!]! pageInfo: PageInfo! totalCount: Int! }
+type CarrierEdge { cursor: String! node: Carrier! }
+type PageInfo { hasNextPage: Boolean! endCursor: String }
 ```
 
-### このスキーマに対するクエリと SQL 発行数の例
+DB の列名・依存関係・権限はどこにも書かれていない。
+
+### 12.2 ドメイン（純粋関数）と DB の列
+
+```go
+package domain // import: 標準ライブラリのみ
+
+type Status string
+
+const StatusActive Status = "ACTIVE"
+
+// Carrier は DB の行の形（db タグが列名の唯一の情報源）。業務関数には渡さない。
+type Carrier struct {
+    ID        int64     `db:"id"`
+    TenantID  string    `db:"tenant_id"`
+    Name      string    `db:"name"`
+    Code      string    `db:"code"`
+    Status    Status    `db:"status"`
+    Battery   int       `db:"battery_pct"`
+    Lat       float64   `db:"lat"`
+    Lng       float64   `db:"lng"`
+    CreatedAt time.Time `db:"created_at"`
+}
+
+func DisplayName(name, code string) string { return name + " (" + code + ")" }
+
+func CanDispatch(status Status, battery int) bool {
+    return status == StatusActive && battery >= 30
+}
+```
+
+### 12.3 外部サービス（GraphQL を知らない）
+
+```go
+package eta
+
+type Query struct { // 比較可能（map のキーにできる）
+    CarrierID int64
+    Lat, Lng  float64
+}
+
+type Client interface {
+    // EstimateBatch はテナント内のキャリアについてだけ到着予定を返す。
+    EstimateBatch(ctx context.Context, tenantID string, qs []Query) (map[Query]time.Time, map[Query]error, error)
+}
+```
+
+### 12.4 登録（唯一の接着層）
+
+```go
+package graph
+
+var (
+    carrierID        = gqllite.Col(func(c *domain.Carrier) *int64 { return &c.ID })
+    carrierTenant    = gqllite.Col(func(c *domain.Carrier) *string { return &c.TenantID })
+    carrierName      = gqllite.Col(func(c *domain.Carrier) *string { return &c.Name })
+    carrierCode      = gqllite.Col(func(c *domain.Carrier) *string { return &c.Code })
+    carrierStatus    = gqllite.Col(func(c *domain.Carrier) *domain.Status { return &c.Status })
+    carrierBattery   = gqllite.Col(func(c *domain.Carrier) *int { return &c.Battery })
+    carrierLat       = gqllite.Col(func(c *domain.Carrier) *float64 { return &c.Lat })
+    carrierLng       = gqllite.Col(func(c *domain.Carrier) *float64 { return &c.Lng })
+    carrierCreatedAt = gqllite.Col(func(c *domain.Carrier) *time.Time { return &c.CreatedAt })
+)
+
+func Register(r *gqllite.Registry, etaClient eta.Client) {
+    carriers := gqllite.NewTable(r, "carriers", carrierID, carrierTenant)
+
+    displayName := gqllite.Derive2(carrierName, carrierCode, domain.DisplayName)
+    canDispatch := gqllite.Derive2(carrierStatus, carrierBattery, domain.CanDispatch)
+
+    etaQuery := gqllite.Derive3(carrierID, carrierLat, carrierLng,
+        func(id int64, lat, lng float64) eta.Query { return eta.Query{CarrierID: id, Lat: lat, Lng: lng} })
+    arrival := gqllite.Batch("eta.EstimateBatch", etaQuery,
+        func(ctx context.Context, req gqllite.BatchRequest[eta.Query]) (gqllite.BatchResult[eta.Query, time.Time], error) {
+            vals, errs, err := etaClient.EstimateBatch(ctx, req.Scope.ID(), req.Keys)
+            return gqllite.BatchResult[eta.Query, time.Time]{Values: vals, Errors: errs}, err
+        },
+        gqllite.Timeout(300*time.Millisecond))
+
+    c := gqllite.Bind(r, "Carrier", carriers)
+    c.Field("id", carrierID)
+    c.Field("name", carrierName)
+    c.Field("displayName", displayName)
+    c.Field("canDispatch", canDispatch)
+    c.Field("estimatedArrival", arrival) // Maybe[time.Time] → Nullable の DateTime
+
+    q := r.Query()
+    q.Field("carrier", gqllite.Lookup(carriers, carrierID, "id"))
+    q.Field("carriers", gqllite.List(carriers, gqllite.OrderBy(carrierCreatedAt.Desc()), gqllite.MaxFirst(50)))
+}
+```
+
+### 12.5 クエリと取得計画
 
 ```graphql
-query CarrierDetail($id: ID!) {
-  carrier(id: $id) {                 # L1: carriers WHERE id = ANY        (1)
-    name
-    mountedDrone { name battery }    # L2: drones WHERE id = ANY          (1)
-    drones(first: 10) {              # L2: drones ROW_NUMBER PARTITION BY (1) ※別ローダー
-      nodes { name carrier { name } }# L3: carriers WHERE id = ANY        (1)
-      pageInfo { hasNextPage endCursor }
-    }
-    tags { label }                   # L2: carrier_tags JOIN tags         (1)
+query Board {
+  carriers(first: 20) {
+    nodes { name displayName canDispatch estimatedArrival }
   }
 }
 ```
 
-合計 **5 クエリ**。`carriers` 一覧で 100 件を取得しても、発行数は同じく 5 クエリになる（N+1 なし）。
+**FetchPlan**
+
+```
+ObjectSet S1  Table=carriers  Origin=List(first=20, order=created_at DESC, id DESC)
+  Columns : id, created_at, name, code, status, battery_pct, lat, lng
+            └ id: 主キー・カーソル・etaQuery の入力   created_at: 並び順
+              name: 公開 + displayName の入力         code: displayName の入力（非公開）
+              status, battery_pct: canDispatch の入力（非公開）  lat, lng: etaQuery の入力（非公開）
+  Stage 1 (純粋計算): displayName, canDispatch, etaQuery
+  Stage 2 (Batch)  : estimatedArrival ← GroupKey{Batch=eta.EstimateBatch, Scope=t1}
+```
+
+**ResponsePlan**
+
+```
+carriers (CarrierConnection!, S1)
+└ nodes ([Carrier!]!, S1 の各行)
+   ├ name             → S1.carrierName      String!
+   ├ displayName      → S1.displayName      String!
+   ├ canDispatch      → S1.canDispatch      Boolean!
+   └ estimatedArrival → S1.arrival          DateTime（Nullable）
+```
+
+`status`・`battery_pct`・`code`・`lat`・`lng` は取得するが、ResponsePlan に無いのでレスポンスには出ない。
+
+### 12.6 実行の順序
+
+| 段 | 処理 | I/O |
+|---|---|---|
+| 階層 1・SQL | `SELECT id, created_at, name, code, status, battery_pct, lat, lng FROM carriers WHERE tenant_id = ? ORDER BY created_at DESC, id DESC LIMIT 21` | SQL 1 本 |
+| 階層 1・Stage 1 | 20 行それぞれについて `DisplayName`・`CanDispatch`・`etaQuery` を計算 | なし |
+| 階層 1・Stage 2 | `etaQuery` 20 個を重複除去して `EstimateBatch(ctx(300ms), "t1", keys)` | API 1 回 |
+| 組み立て | ResponsePlan をたどって JSON を書く（21 件目は `hasNextPage` の判定だけに使う） | なし |
+
+20 件でも 50 件でも、I/O は **SQL 1 本 + API 1 回**で変わらない。
+
+### 12.7 エラー時の動作
+
+| 状況 | 結果 |
+|---|---|
+| ETA サービスが 1 件だけ失敗（`Errors[k]`） | その行の `estimatedArrival` だけが null + エラー（path `["carriers","nodes",i,"estimatedArrival"]`）。ほかの行・ほかのフィールドは正常 |
+| ETA サービスに該当キーが無い | その行の `estimatedArrival` が null。**エラーは出さない**（「予測できない」は正常な状態として契約に書いてあるため） |
+| ETA サービス全体がダウン、または 300ms でタイムアウト | 全行の `estimatedArrival` が null + 行ごとのエラー（`INTERNAL_SERVER_ERROR` / `TIMEOUT`）。`name`・`canDispatch` は正常に返る |
+| `battery_pct` が NULL（DB の不整合） | `int` で宣言しているので `UNEXPECTED_NULL` → `canDispatch`（Boolean!）が失敗 → その Carrier（`[Carrier!]!` の要素）が null → リスト全体が null → … → `carriers`（Non-Null）→ `"data": null`。ゼロ値で「出動不可」と誤判定することはしない。§6.5 の DB 照合でこの不整合を起動時に警告できる |
+| `CanDispatch` が panic | recover して INTERNAL。null 伝播は上の行と同じ |
+| `X-Tenant-ID` が無い | SQL も API も実行しない。`carriers` に `UNAUTHENTICATED` → `"data": null` |
+
+---
+
+## 13. 変更影響シナリオ
+
+| # | 変更 | 修正する箇所 | 修正しない層 | 検出の仕組み |
+|---|---|---|---|---|
+| 1 | DB の列名 `battery_pct` → `battery_level` | `domain.Carrier.Battery` の `db` タグを 1 か所（とマイグレーション。gqllite の外） | 公開スキーマ、業務関数、登録コード（`Col` は Go のフィールドを指しているため）、sqlrepo | マイグレーションの適用漏れは `VerifySchemaOnStartup` で起動時に検出。照合を無効にしている場合は、最初の SQL 実行時にエラー |
+| 2 | 公開フィールド名 `canDispatch` → `isDispatchable` | `.graphqls` と、登録コードの `c.Field("isDispatchable", canDispatch)` の文字列 | 業務関数、DB、sqlrepo、ドメイン構造体 | 片方だけ直すと起動時エラー（「スキーマのフィールドに結び付けが無い」/「結び付け先がスキーマに無い」）。移行期間は旧名に `@deprecated` を付け、同じ `canDispatch` の値を 2 つのフィールドに結び付ける（計算は 1 回だけ） |
+| 3 | `canDispatch` に入力「整備期限 `next_maintenance_at`」を追加 | `domain.CanDispatch` のシグネチャと中身（業務の変更そのもの）、`domain.Carrier` に列のフィールド（`db` タグ）を追加、登録を `Derive2` → `Derive3` に変更 | 公開スキーマ、sqlrepo（列は動的に渡すため） | シグネチャを変えると登録コードがコンパイルエラーになるので、修正漏れが起きない。新しい列は計画が自動で SELECT に足す |
+| 4 | `battery` を DB から外部のテレメトリサービスに置き換え | 登録コード: `carrierBattery` を `gqllite.Must(gqllite.Batch("telemetry.Battery", carrierID, telemetryAdapter))` に変え、アダプタを追加 | 公開スキーマ、業務関数（`CanDispatch` は `int` を受け取るまま）、sqlrepo | 型は `Value[Carrier, int]` のままなのでコンパイルが通る。計画は自動で変わる：SELECT から `battery_pct` が消え、Stage が「SQL → telemetry と etaQuery → canDispatch と ETA」の順になる |
+
+シナリオ 4 の計画の変化:
+
+```
+変更前: SQL(..., battery_pct) → Stage1{displayName, canDispatch, etaQuery} → Stage2{ETA}
+変更後: SQL(battery_pct なし) → Stage1{displayName, etaQuery}
+                              → Stage2{telemetry.Battery, ETA}（同じ段で並列）
+                              → Stage3{canDispatch}
+```
+
+---
+
+## 14. 保証の分類
+
+| 保証 | 起動時の検証 | コンパイル時 | 実行時 | 利用側の責任 |
+|---|---|---|---|---|
+| スキーマの全フィールドに解決方法がある | ○（未登録・二重登録・存在しない名前） | v0.2 でフィールド名の定数を生成すれば ○ | — | — |
+| フィールドとテーブル型の取り違え | — | ○（`Bindable[T]`） | — | — |
+| GraphQL の型と V の対応 | ○（§11.4） | — | Int の範囲、Enum の値 | — |
+| 列が実在する | ○（`db` タグ。任意で `information_schema` との照合） | フィールドの存在と型（`Col` のセレクタ） | SQL のエラー（照合を無効にした場合） | マイグレーションの適用 |
+| 計算の入力の宣言 | — | ○（`DeriveN`） | ○（`Row[T]` の `ErrUndeclaredInput`） | `DeriveRow` では正しく宣言すること |
+| 依存の循環が無い | ○（トポロジカルソート） | 通常は構造上作れない | — | — |
+| 行スコープ（自動 SQL） | ○（スコープ列の無いテーブルは登録不可） | ○（`Spec` は `scope.Tenant` を要求） | ○（無効なスコープで `ErrNoScope`、I/O 0 回） | — |
+| 行スコープ（カスタム取得） | — | `BatchRequest.Scope` を必ず受け取る | GroupKey によるスコープ分離 | **サービスが絞り込むこと**（§10.3） |
+| フィールド認可 | ○（Nullable のフィールドだけ） | — | ○（計画時に判定。拒否したフィールド専用の列は取得しない） | 機微な列を計算に使う設計の判断 |
+| N+1 防止 | — | — | ○（SQL・Batch は階層・段ごとに 1 回） | Batch の関数内でキーごとに I/O しないこと |
+| バッチを誤って共有しない | — | GroupKey は比較可能な構造体 | ○ | — |
+| ゼロ値による誤判定をしない | — | `*X` / `Maybe[V]` で NULL・結果なしを型で区別 | ○（`UNEXPECTED_NULL`） | NULL になりうる列を `*X` で宣言すること |
+| SQL インジェクション | ○（識別子は許可リスト） | — | 値はすべてプレースホルダ | 自分で書く SQL |
+| 負荷制限 | ○（Config の値の範囲） | — | ○（深さ・エイリアス・`first`。I/O の前に判定） | — |
+| 業務関数が純粋である | — | — | panic の recover のみ | ○ |
+| DDL を実行しない | — | sqlrepo は SELECT しか組み立てない | — | — |
+
+---
+
+## 15. 未対応の機能と拒否する条件
+
+### 15.1 起動時に拒否する
+
+- スキーマに `Mutation` / `Subscription` がある
+- スキーマのフィールドに結び付けが無い、結び付けが二重にある、結び付け先がスキーマに無い
+- GraphQL の型と V が対応しない（Non-Null に `*X` / `Maybe` を結び付けた場合を含む）
+- `Col` のセレクタが構造体のフィールドを指していない、またはそのフィールドに `db` タグが無い／`db:"-"`
+- `NewTable` にスコープ列が無い
+- `RequireRole` を Non-Null のフィールドに付けた
+- 依存グラフに循環がある
+- オブジェクト型のフィールドを、リレーション以外（`Col` / `Derive` / `Batch`）に結び付けた
+- Connection 型の形が §4 と違う（`edges` / `nodes` / `pageInfo` / `totalCount` 以外のフィールドがある）
+- Lookup の引数の型を K に変換できない（v0.1 は `string` と `int64` のみ）
+
+### 15.2 リクエスト時に拒否する（I/O の前）
+
+- パース・検証のエラー、Mutation / Subscription の operation
+- 深さ・エイリアス数・`first` の上限を超えた、カーソルが不正
+- Introspection が無効なときの `__schema` / `__type`
+- 本文のサイズ超過、`application/json` 以外の Content-Type
+
+### 15.3 v0.1 で未対応（将来の拡張）
+
+| 機能 | 予定 |
+|---|---|
+| Union / Interface（実行時に型が決まるもの） | v0.3 |
+| ページング以外の引数（計算フィールドの引数、フィルタ、並び順の指定） | v0.2（引数を Value の入力として扱う） |
+| 単一対象の取得（`LoadEach`） | v0.2（保証範囲外であることを明示して提供） |
+| 外部サービスを取得元とするオブジェクト型（リレーションの取得元をカスタムにする） | v0.2 |
+| 入力型・フィールド名定数のコード生成 | v0.2 |
+| スコープの無い共有マスタテーブル（`Unscoped`） | v0.2 で検討 |
+| リクエストをまたいだキャッシュ・共有 | 未定 |
+| コスト分析、Persisted Query、OpenTelemetry | v0.3 |
+| Vue 製 Playground（v0.1 設計書 §16） | v0.4 |
+| PostgreSQL | 未定 |
+| `@defer` / `@stream` | 対応しない（introspection からも隠す） |
+
+---
+
+## 16. 負荷制限・HTTP・Introspection・Playground・Config
+
+v0.1 設計書の §11・§12・§13・§14・§15・§17 を、次の点だけ変えて引き継ぐ。
+
+| 項目 | v0.2 での扱い |
+|---|---|
+| 負荷制限 | 深さ・エイリアス数・`first` の上限（`min(MaxFirst, Config.MaxPageSize)`）を計画時に検証する。コスト分析（`@cost`）はディレクティブを使わない形に作り直す必要があるので v0.3 に延期 |
+| HTTP | `POST /graphql`（`application/json` のみ）、CORS、本文サイズの上限。開発用の `HeaderAuthenticator`（`X-Tenant-ID` / `X-User-ID` / `X-Roles` をそのまま信用する）と、本番用に差し替える `Authenticator` を用意する |
+| Introspection | スキーマに内部用の情報が無いので、そのまま返す。隠すのは `@defer` だけ。本番では無効 |
+| Playground | v0.1 は GraphiQL（CDN）。Vue 製は v0.4 |
+| エラー | §11.3 のコードを追加。本番では内部エラーをマスクする |
+
+### Config（v0.1）
+
+```yaml
+mode: production                 # development | production
+limits:
+  max_depth: 10
+  max_aliases: 15
+  max_page_size: 100
+  default_page_size: 20
+  query_timeout: 10s
+mysql:
+  batch_size: 500                # IN 句 1 回あたりのキー数
+  db_concurrency: 4              # 1 階層内で並列に発行する SQL の数
+  verify_schema_on_startup: false  # information_schema との照合（読み取りのみ）
+batch:
+  default_timeout: 0             # 0 ならリクエスト全体の期限だけ
+  max_keys: 1000                 # Batch 1 回あたりのキー数（超えたら分割）
+server:
+  endpoint_path: /graphql
+  playground_enabled: false
+  introspection_enabled: false
+  mask_internal_errors: true
+  max_body_bytes: 1048576
+  allowed_origins: []
+```
+
+---
+
+## 17. テスト方針
+
+`gqllite/gqltest` に、I/O の記録（SQL と Batch の呼び出し）、I/O 回数のアサート、フィクスチャから組み立てる偽の Batch、を用意する。
+
+### 17.1 認可漏れ
+
+| テスト | 方法 |
+|---|---|
+| 自動 SQL の行スコープ | I/O 記録のフックで、**発行された全 SQL** に `tenant_id = ?` が含まれ、最初の引数がリクエストのテナントであることを確認する（全結合テストの後処理として常に実行） |
+| スコープが無いリクエスト | I/O が 0 回で、該当フィールドが `UNAUTHENTICATED` になる |
+| テナント分離 | 2 テナントのフィクスチャで、lookup・一覧・リレーション・COUNT・ページングの各経路について、他テナントの行が出ないこと |
+| カスタム取得の契約 | `gqltest.BatchContract(fn)`：他テナントのキーを混ぜて呼び、結果なしとして扱われることを確認するヘルパ（利用者が自分のサービスに対して実行する） |
+| フィールド認可 | ロールが無いと `FORBIDDEN` + null になり、そのフィールドだけが必要とする列が SELECT に入らない |
+| 内部用の値が漏れない | レスポンスのキーの集合が、選択したフィールドの集合と完全に一致する |
+| `domain` と `sqlrepo` の独立性 | `go list -deps ./domain/... ./gqllite/sqlrepo` に gqllite 本体・gqlparser が含まれないこと（CI） |
+
+### 17.2 依存不足
+
+| テスト | 方法 |
+|---|---|
+| 単独選択と全選択の一致（自動） | `gqltest.CheckIsolation(registry, fixtures)`：各フィールドを**単独で**選択した結果と、全フィールドを選択した結果のそのフィールドの値が一致することを、全オブジェクト型について確認する。`DeriveRow` の宣言漏れや、偶然 SELECT されていた列への依存を検出する |
+| `Row[T]` の未宣言アクセス | `ErrUndeclaredInput` になり、ゼロ値が返らないこと |
+| 起動時の検証 | `db` タグの無いフィールド、循環（`Lazy` を使ったテスト用の登録）、型の不一致、Non-Null への `Maybe` の結び付け、がそれぞれ起動時エラーになること |
+
+### 17.3 カラム最適化漏れ
+
+| テスト | 方法 |
+|---|---|
+| SELECT 列の完全一致 | 代表的なクエリについて、SELECT 列の集合を期待値と比較する（多すぎても少なすぎても失敗）。例：`{ carriers { nodes { name } } }` → `{id, created_at, name}` |
+| 推移的な依存 | `canDispatch` だけを選択すると `status, battery_pct` が入り、`name` が入らない |
+| `SELECT *` が無い | 発行された全 SQL を検査する |
+| 取得方法の差し替え | §13 シナリオ 4 の登録で、`battery_pct` が SELECT から消えること |
+
+### 17.4 バッチの誤共有
+
+| テスト | 方法 |
+|---|---|
+| GroupKey の性質 | GroupKey の各要素（テーブル・キー列・`first`・`after`・並び順・スコープ・Batch の定義）を 1 つずつ変えると、必ず別のグループになる（表駆動テスト） |
+| エイリアスの共有 | §7.3 の例で、SQL が 3 本（S1・S2・S3）、S1 の列が和集合になること |
+| キーでの対応付け | 偽の Batch が、結果を**キーの順序を入れ替えて**返しても正しく対応付けられる。要求していないキーは無視される |
+| チャンク分割 | `BatchSize=2` で、分割されても結果が同じであること |
+
+### 17.5 null 伝播
+
+表駆動テストで、次の組み合わせを網羅する。
+
+- **値の種類**: Col / Derive / DeriveRow / Batch / Must / BelongsTo / HasMany
+- **失敗の種類**: NULL / 結果なし / キーごとの失敗 / 全体の失敗 / timeout / panic / 認可拒否
+- **Null 許容性**: Nullable / Non-Null / リストの要素が Non-Null
+
+確認すること:
+
+- `data` の形
+- エラーの path（エイリアス、リストの添字を含む）
+- エラーが path ごとに 1 件ずつであること
+- 兄弟フィールドが残ること
+- 共有された ObjectSet の失敗が、それぞれのレスポンス位置で独立に伝播すること
+
+### 17.6 N+1 の回帰
+
+- 件数（`first` = 1 / 20 / 100）を変えても、SQL の本数と Batch の呼び出し回数が変わらない
+- §12 の例で SQL 1 本 + API 1 回
+
+---
+
+## 18. ロードマップ
+
+### v0.1（最小実装）
+
+§12 の例が §12.7 のエラー動作と §17 のテストを含めて動くこと、を完了条件にする。
+
+- スキーマの読み込み（gqlparser）と起動時の検証（§6.5・§15.1）
+- 登録 API: `Col`、`Derive1..4`（`E` 版を含む）、`DeriveRow` / `Row[T]` / `Get`、`Batch` / `Maybe` / `Must`、`NewTable`、`Bind`、`BelongsTo(Opt)`、`HasMany`（ページング付き）、`Lookup`、`List`、`RequireRole`
+- `gqllite/scope`、`gqllite/sqlrepo`（sqlx・MySQL 8.0）
+- FetchPlan / ResponsePlan / ExecState、階層 × 段の実行、組み立ての最後に null 伝播
+- 負荷制限、エラーとマスキング、introspection、HTTP、GraphiQL、構造化ログ
+- `gqllite/gqltest`: I/O の記録、`CheckIsolation`、`BatchContract`
+- MySQL の結合テストを動かす CI
+
+### v0.2
+
+- コード生成（任意）: スキーマからフィールド名の定数、`DeriveRow` 用の専用入力型（例：`CarrierCanDispatchInput`）を生成し、未宣言の入力へのアクセスをコンパイル時に防ぐ
+- 引数付きの計算フィールド（引数を Value の入力として扱い、GroupKey に正規化した引数を入れる）
+- `LoadEach`（保証範囲外であることを明示）、カスタムの取得元を持つオブジェクト型、`Unscoped` テーブル
+- `gqllite explain`: どの列・Batch がどの公開フィールドに流れるかの一覧（機微な列の間接公開の確認用。§10.4）
+
+### v0.3 以降
+
+- Union / Interface、フィルタ、コスト分析、Persisted Query、OpenTelemetry（v0.3）
+- Vue 製 Playground と SQL・段のデバッグ表示（v0.4）
+
+### PR #1 のプロトタイプからの移行
+
+| プロトタイプの部品 | v0.1 での扱い |
+|---|---|
+| `schema.graphqls`（内部ディレクティブ付き） | **廃止**。§12.1 の形に書き直し、マッピングは `graph/` の登録コードへ移す |
+| `catalog.go`（ディレクティブの解釈） | **廃止** → 登録 API（§5）で置き換える |
+| `plan.go`（SELECT 列の和集合、制限、フィールド認可） | FetchPlan / ResponsePlan に分割して作り直す。制限の判定とフィールド収集は流用する |
+| `sqlbuilder.go`（スコープ必須、0 件ガード、分割、`ROW_NUMBER()`、カーソル） | `gqllite/sqlrepo` の内部実装として流用する。`database/sql` から sqlx へ移行する |
+| `executor.go`（幅優先、null 伝播） | 「階層 × 段」の実行と「最後に組み立て」に作り直す。null 伝播の規則とテストは流用する |
+| `introspection.go`, `handler.go`, エラー・Config | ほぼ流用する（内部ディレクティブを隠す処理だけ削る） |
+| `RequiredRow` | `Row[T]` と `DeriveN` に置き換える |
+| `db/*.sql` | テスト用のフィクスチャとして残す（gqllite 本体は DDL を実行しない） |
+
+---
+
+## 19. 自己レビューと未解決事項
+
+### 19.1 要求との対応
+
+| 要求 | 対応する章 |
+|---|---|
+| 公開スキーマを純粋な契約にし、内部ディレクティブを埋め込まない | §4、ADR-2 廃止、ADR-9 |
+| API・業務処理・DB マッピング・マイグレーションを独立に変更できる | §3、§13 |
+| DDL を実行せず、マイグレーションに依存しない | §0.3、§6.5（照合は読み取りのみ） |
+| 解決方法の 4 パターン | §5.3 |
+| 依存の宣言から取得計画と入力を決め、不足を検出する | §6、§7.2 |
+| 循環の拒否 | §6.5 |
+| カスタム取得のバッチ化とその契約 | §8、§10.3 |
+| 認可の 3 層の分離 | §10 |
+| 取得計画とレスポンス計画の分離、多段解決 | §7 |
+| Carrier の例と 4 つの変更シナリオ | §12、§13 |
+| 保証の分類、拒否する条件、最小実装の範囲、テスト方針 | §14、§15、§18、§17 |
+
+### 19.2 未解決事項とリスク
+
+| # | 論点 | 現状の判断と、残るリスク |
+|---|---|---|
+| R1 | フィールド名の文字列（`c.Field("canDispatch", ...)`）は起動時にしか検査できない | v0.2 でフィールド名の定数を生成する。それまでは起動時エラーで検出する（本番に出る前に CI の起動テストで止まる） |
+| R2 | `Col` のセレクタからフィールドを特定する方法 | ゼロ値の `*T` に対してセレクタを呼び、返ってきたポインタを `reflect` のフィールドのアドレスと比べる（`unsafe` は不要）。設計時に試作プログラムで、埋め込み構造体の探索と、フィールド以外を指すセレクタの拒否を確認した。埋め込み構造体とその先頭フィールドは同じアドレスになるため、**アドレスに加えて型も一致すること**を条件にする必要がある。セレクタが毎回同じフィールドを返すこと（条件分岐しないこと）は前提とし、検証はしない |
+| R3 | `db` タグを持つ構造体を `domain` に置くと、ドメインが DB の列名を知ることになる | 指示どおり `db` タグを唯一の情報源にした。ドメインと DB の列名を切り離したい場合は、列定義だけを持つ `store` パッケージに構造体を分けてもよい（gqllite 側の変更は不要）。どちらにするかはアプリケーションの判断 |
+| R4 | Batch 全体が失敗すると、行の数だけエラーが出る（20 行なら 20 件） | GraphQL の仕様（path ごとのエラー）に従った。エラー件数の上限と、要約エラー（`extensions.affectedPaths`）を v0.2 で検討する |
+| R5 | レスポンスを最後に組み立てるので、null 伝播で消える枝の下も取得する | エラー時だけの無駄なので v0.1 では許容する。必要になれば「Non-Null の失敗が確定した ObjectSet の子を、次の階層で取得しない」最適化を入れる（計画は変えずに ExecState 側で判定できる） |
+| R6 | 機微な列を、広く公開される計算の入力に使うと間接的に漏れる | フレームワークでは防げない（§10.4）。v0.2 の `gqllite explain` で、列から公開フィールドへの流れを確認できるようにする |
+| R7 | `DeriveN` の上限が 4 個 | 5 個以上は `DeriveRow`（実行時の検査）か、v0.2 の生成した入力型を使う。上限を 6 個程度まで増やすかは実装時に判断する |
+| R8 | スコープの無い共有マスタ（国コードなど） | v0.1 では登録できない。`Unscoped("理由")` を明示的な例外として v0.2 で検討する（監査ログに残す） |
+| R9 | `Lookup` の引数（ID は文字列）から K への変換 | v0.1 は `string` / `int64` のみ。`"01"` と `1` のように、MySQL では同じ値として比較されるが Go のキーとしては違うものの扱いは、変換後の K で比較することで解消する |
+| R10 | 計画のキャッシュ | v0.1 は AST だけをキャッシュし、計画はリクエストごとに作る。計画は変数（`@skip`・`first`）とフィールド認可（主体）に依存するので、キャッシュするにはキーの設計が必要 |
+| R11 | 業務関数の純粋性はフレームワークでは検査できない | 規約とレビューで担保する。panic だけは recover する |
+| R12 | `estimatedArrival` のように、外部サービスが遅いとリクエスト全体が遅くなる | Batch ごとのタイムアウト（§8.5）で上限を決め、超えたら null + `TIMEOUT` で部分成功を返す |

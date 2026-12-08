@@ -2,8 +2,12 @@
 
 Query 専用・gqlgen 非依存の GraphQL 実行エンジン（Go + MySQL 8.0）。構文解析と検証だけ [vektah/gqlparser](https://github.com/vektah/gqlparser) を使う。
 
-- 設計書: [docs/design.md](docs/design.md)
+- 設計書: [docs/design.md](docs/design.md)（v0.2）
 - サンプルスキーマ: [schema.graphqls](schema.graphqls)
+
+> **注意**: 現在の `internal/gqllite` と `schema.graphqls` は、設計書 v0.1（スキーマにディレクティブを埋め込む方式）のプロトタイプです。
+> 設計書 v0.2 では、公開スキーマを純粋な契約にし、マッピング・依存・計算・バッチを Go コードで登録する方式に変更しました。
+> プロトタイプは v0.1 マイルストーンで置き換えます（設計書 §18「PR #1 のプロトタイプからの移行」）。
 
 ## 構成
 
