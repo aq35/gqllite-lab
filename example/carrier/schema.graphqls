@@ -1,0 +1,87 @@
+# Carrier サンプルの公開スキーマ（純粋な API 契約）。
+# DB の列名・依存関係・権限はここに書かない（graph/register.go で宣言する）。
+
+scalar DateTime
+
+type Query {
+  "ID でキャリアを 1 件取得する（見つからなければ null）"
+  carrier(id: ID!): Carrier
+  "ID でドローンを 1 件取得する"
+  drone(id: ID!): Drone
+  "キャリアの一覧（新しい順）"
+  carriers(first: Int, after: String): CarrierConnection!
+}
+
+enum CarrierStatus {
+  ACTIVE
+  MAINTENANCE
+  RETIRED
+}
+
+type Carrier {
+  id: ID!
+  name: String!
+  "表示名（名前とコード）"
+  displayName: String!
+  status: CarrierStatus!
+  "バッテリー残量（%）"
+  battery: Int!
+  "出動可能か（稼働中かつバッテリー 30% 以上）"
+  canDispatch: Boolean!
+  "到着予定時刻。予測できない場合は null"
+  estimatedArrival: DateTime
+  createdAt: DateTime!
+  "搭載中のドローン"
+  mountedDrone: Drone
+  "所属ドローン（ページング）"
+  drones(first: Int, after: String): DroneConnection!
+  "所属パイロット"
+  pilots: [Pilot!]!
+  "管理者だけが読める内部コード"
+  internalSecretCode: String
+}
+
+type Drone {
+  id: ID!
+  name: String!
+  battery: Int!
+  "バッテリー残量の区分"
+  batteryLevel: String!
+  createdAt: DateTime!
+  carrier: Carrier!
+}
+
+type Pilot {
+  id: ID!
+  name: String!
+  license: String
+}
+
+type CarrierConnection {
+  edges: [CarrierEdge!]!
+  nodes: [Carrier!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+
+type CarrierEdge {
+  cursor: String!
+  node: Carrier!
+}
+
+type DroneConnection {
+  edges: [DroneEdge!]!
+  nodes: [Drone!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+
+type DroneEdge {
+  cursor: String!
+  node: Drone!
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  endCursor: String
+}

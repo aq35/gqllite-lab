@@ -54,7 +54,7 @@ func HeaderAuthenticator() Authenticator {
 
 // Handler は POST /graphql と GET /playground を提供する。
 type Handler struct {
-	exec *Executor
+	exec *Engine
 	cfg  Config
 	auth Authenticator
 	log  *slog.Logger
@@ -62,7 +62,7 @@ type Handler struct {
 }
 
 // NewHandler は HTTP ハンドラを作る。auth が nil なら全リクエストが匿名になる。
-func NewHandler(exec *Executor, auth Authenticator, logger *slog.Logger) *Handler {
+func NewHandler(exec *Engine, auth Authenticator, logger *slog.Logger) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -158,7 +158,8 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		"depth", resp.Stats.Depth,
 		"aliases", resp.Stats.Aliases,
 		"levels", resp.Stats.Levels,
-		"sql_count", resp.Stats.SQLCount,
+		"sql_count", resp.Stats.Fetches,
+		"batch_calls", resp.Stats.BatchCalls,
 		"cache_hit", resp.Stats.CacheHit,
 		"error_count", len(resp.Errors),
 		"error_codes", codes,
@@ -205,7 +206,7 @@ var playgroundTmpl = template.Must(template.New("playground").Parse(`<!DOCTYPE h
       fetcher,
       defaultEditorToolsVisibility: true,
       defaultHeaders: JSON.stringify({ "X-Tenant-ID": "t1", "X-User-ID": "dev", "X-Roles": "ADMIN" }, null, 2),
-      defaultQuery: "query {\n  carriers(first: 2) {\n    nodes { id name statusLabel drones(first: 2) { nodes { name } } }\n    pageInfo { hasNextPage endCursor }\n  }\n}\n",
+      defaultQuery: "query {\n  carriers(first: 2) {\n    nodes { id name displayName canDispatch estimatedArrival drones(first: 2) { nodes { name } } }\n    pageInfo { hasNextPage endCursor }\n  }\n}\n",
     }));
   </script>
 </body>

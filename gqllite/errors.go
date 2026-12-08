@@ -1,8 +1,11 @@
 package gqllite
 
 import (
+	"context"
 	"errors"
 	"fmt"
+
+	"github.com/aq35/gqllite-lab/gqllite/scope"
 
 	"github.com/vektah/gqlparser/v2/gqlerror"
 )
@@ -21,6 +24,10 @@ const (
 	CodeNotFound             = "NOT_FOUND"
 	CodeTimeout              = "TIMEOUT"
 	CodeInternal             = "INTERNAL_SERVER_ERROR"
+
+	// 内部扱いのコード（本番ではマスクして INTERNAL_SERVER_ERROR になる）
+	CodeUnexpectedNull  = "UNEXPECTED_NULL"
+	CodeUndeclaredInput = "UNDECLARED_INPUT"
 )
 
 // Location はクエリ文字列中の位置。
@@ -54,8 +61,14 @@ func NewError(code, format string, args ...any) *Error {
 	return &Error{Message: fmt.Sprintf(format, args...), Extensions: map[string]any{"code": code}}
 }
 
-// ErrNoScope は認可スコープが無い状態で SQL を組み立てようとしたときのエラー。
-var ErrNoScope = NewError(CodeUnauthenticated, "tenant scope is required")
+// internalError はクライアントに詳細を見せない内部エラー。mask が false のときだけ code と詳細を出す。
+type internalError struct {
+	code string
+	err  error
+}
+
+func (e *internalError) Error() string { return e.err.Error() }
+func (e *internalError) Unwrap() error { return e.err }
 
 func withPath(e *Error, path []any) *Error {
 	cp := *e
@@ -70,6 +83,19 @@ func toPublic(err error, mask bool) *Error {
 	if errors.As(err, &ge) {
 		cp := *ge
 		return &cp
+	}
+	if errors.Is(err, scope.ErrNoScope) {
+		return NewError(CodeUnauthenticated, "tenant scope is required")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return NewError(CodeTimeout, "timed out")
+	}
+	if errors.Is(err, context.Canceled) {
+		return NewError(CodeTimeout, "canceled")
+	}
+	var ie *internalError
+	if errors.As(err, &ie) && !mask {
+		return NewError(ie.code, "%s", ie.err.Error())
 	}
 	if mask {
 		return NewError(CodeInternal, "internal error")

@@ -1,0 +1,99 @@
+// Package graph は公開スキーマと、ドメイン・DB・外部サービスを結び付ける唯一の接着層。
+package graph
+
+import (
+	"context"
+	"time"
+
+	"github.com/aq35/gqllite-lab/example/carrier/domain"
+	"github.com/aq35/gqllite-lab/example/carrier/eta"
+	"github.com/aq35/gqllite-lab/gqllite"
+)
+
+// 列トークン（db タグから列名を読む）
+var (
+	carrierID        = gqllite.Col(func(c *domain.Carrier) *int64 { return &c.ID })
+	carrierTenant    = gqllite.Col(func(c *domain.Carrier) *string { return &c.TenantID })
+	carrierName      = gqllite.Col(func(c *domain.Carrier) *string { return &c.Name })
+	carrierCode      = gqllite.Col(func(c *domain.Carrier) *string { return &c.Code })
+	carrierStatus    = gqllite.Col(func(c *domain.Carrier) *domain.Status { return &c.Status })
+	carrierBattery   = gqllite.Col(func(c *domain.Carrier) *int { return &c.Battery })
+	carrierLat       = gqllite.Col(func(c *domain.Carrier) *float64 { return &c.Lat })
+	carrierLng       = gqllite.Col(func(c *domain.Carrier) *float64 { return &c.Lng })
+	carrierCreatedAt = gqllite.Col(func(c *domain.Carrier) *time.Time { return &c.CreatedAt })
+	carrierMounted   = gqllite.Col(func(c *domain.Carrier) **int64 { return &c.MountedDroneID })
+	carrierSecret    = gqllite.Col(func(c *domain.Carrier) **string { return &c.InternalSecretCode })
+
+	droneID        = gqllite.Col(func(d *domain.Drone) *int64 { return &d.ID })
+	droneTenant    = gqllite.Col(func(d *domain.Drone) *string { return &d.TenantID })
+	droneCarrierID = gqllite.Col(func(d *domain.Drone) *int64 { return &d.CarrierID })
+	droneName      = gqllite.Col(func(d *domain.Drone) *string { return &d.Name })
+	droneBattery   = gqllite.Col(func(d *domain.Drone) *int { return &d.Battery })
+	droneCreatedAt = gqllite.Col(func(d *domain.Drone) *time.Time { return &d.CreatedAt })
+
+	pilotID        = gqllite.Col(func(p *domain.Pilot) *int64 { return &p.ID })
+	pilotTenant    = gqllite.Col(func(p *domain.Pilot) *string { return &p.TenantID })
+	pilotCarrierID = gqllite.Col(func(p *domain.Pilot) *int64 { return &p.CarrierID })
+	pilotName      = gqllite.Col(func(p *domain.Pilot) *string { return &p.Name })
+	pilotLicense   = gqllite.Col(func(p *domain.Pilot) **string { return &p.License })
+)
+
+// ETATimeout は ETA サービス呼び出しの期限。
+var ETATimeout = 300 * time.Millisecond
+
+// ETABatch は ETA サービスを Batch 関数に合わせる（gqltest.BatchContract で単体検証できるよう公開している）。
+func ETABatch(c eta.Client) func(context.Context, gqllite.BatchRequest[eta.Query]) (gqllite.BatchResult[eta.Query, time.Time], error) {
+	return func(ctx context.Context, req gqllite.BatchRequest[eta.Query]) (gqllite.BatchResult[eta.Query, time.Time], error) {
+		vals, errs, err := c.EstimateBatch(ctx, req.Scope.ID(), req.Keys)
+		return gqllite.BatchResult[eta.Query, time.Time]{Values: vals, Errors: errs}, err
+	}
+}
+
+// Register は Carrier サンプルの解決方法を登録する。
+func Register(r *gqllite.Registry, etaClient eta.Client) {
+	carriers := gqllite.NewTable(r, "carriers", carrierID, carrierTenant)
+	drones := gqllite.NewTable(r, "drones", droneID, droneTenant)
+	pilots := gqllite.NewTable(r, "pilots", pilotID, pilotTenant)
+
+	// 計算（純粋関数）
+	displayName := gqllite.Derive2(carrierName, carrierCode, domain.DisplayName)
+	canDispatch := gqllite.Derive2(carrierStatus, carrierBattery, domain.CanDispatch)
+
+	// 外部サービスの一括取得
+	etaQuery := gqllite.Derive3(carrierID, carrierLat, carrierLng,
+		func(id int64, lat, lng float64) eta.Query { return eta.Query{CarrierID: id, Lat: lat, Lng: lng} })
+	arrival := gqllite.Batch("eta.EstimateBatch", etaQuery, ETABatch(etaClient), gqllite.Timeout(ETATimeout))
+
+	c := gqllite.Bind(r, "Carrier", carriers)
+	c.Field("id", carrierID)
+	c.Field("name", carrierName)
+	c.Field("displayName", displayName)
+	c.Field("status", carrierStatus)
+	c.Field("battery", carrierBattery)
+	c.Field("canDispatch", canDispatch)
+	c.Field("estimatedArrival", arrival)
+	c.Field("createdAt", carrierCreatedAt)
+	c.Field("mountedDrone", gqllite.BelongsToOpt(carrierMounted, drones, droneID))
+	c.Field("drones", gqllite.HasMany(carrierID, drones, droneCarrierID,
+		gqllite.OrderBy(droneCreatedAt.Asc()), gqllite.MaxFirst(50)))
+	c.Field("pilots", gqllite.HasMany(carrierID, pilots, pilotCarrierID, gqllite.OrderBy(pilotID.Asc())))
+	c.Field("internalSecretCode", carrierSecret, gqllite.RequireRole("ADMIN"))
+
+	d := gqllite.Bind(r, "Drone", drones)
+	d.Field("id", droneID)
+	d.Field("name", droneName)
+	d.Field("battery", droneBattery)
+	d.Field("batteryLevel", gqllite.Derive1(droneBattery, domain.BatteryLevel))
+	d.Field("createdAt", droneCreatedAt)
+	d.Field("carrier", gqllite.BelongsTo(droneCarrierID, carriers, carrierID))
+
+	p := gqllite.Bind(r, "Pilot", pilots)
+	p.Field("id", pilotID)
+	p.Field("name", pilotName)
+	p.Field("license", pilotLicense)
+
+	q := r.Query()
+	q.Field("carrier", gqllite.Lookup(carriers, carrierID, "id"))
+	q.Field("drone", gqllite.Lookup(drones, droneID, "id"))
+	q.Field("carriers", gqllite.List(carriers, gqllite.OrderBy(carrierCreatedAt.Desc()), gqllite.MaxFirst(50)))
+}

@@ -1,0 +1,368 @@
+package gqllite
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"reflect"
+	"strconv"
+
+	"github.com/vektah/gqlparser/v2/ast"
+
+	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
+)
+
+// ==== 組み立て ====
+//
+// 取得と計算がすべて終わってから、ResponsePlan をたどってレスポンスを作る。
+// フィールドのエラーはそのパスで errors に記録し、Non-Null の位置なら null を親へ伝播する（GraphQL 仕様 6.4.4）。
+
+// ordered はキーの順序を保つ JSON オブジェクト。
+type ordered struct {
+	keys []string
+	vals []any
+}
+
+func (o *ordered) add(k string, v any) {
+	o.keys = append(o.keys, k)
+	o.vals = append(o.vals, v)
+}
+
+// Get はキーの値を返す（テスト用）。
+func (o *ordered) Get(k string) (any, bool) {
+	for i, key := range o.keys {
+		if key == k {
+			return o.vals[i], true
+		}
+	}
+	return nil, false
+}
+
+// MarshalJSON はフィールド順を保ったまま書き出す。
+func (o *ordered) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, k := range o.keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kb, _ := json.Marshal(k)
+		buf.Write(kb)
+		buf.WriteByte(':')
+		b, err := json.Marshal(o.vals[i])
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(b)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+type assembler struct {
+	st   *execState
+	mask bool
+	errs []*Error
+}
+
+func extend(path []any, seg any) []any {
+	out := make([]any, len(path)+1)
+	copy(out, path)
+	out[len(path)] = seg
+	return out
+}
+
+// fail はエラーを記録し、n の位置が Nullable なら (nil, true)、Non-Null なら (nil, false)（親へ伝播）を返す。
+func (a *assembler) fail(n *respNode, path []any, err error) (any, bool) {
+	if err != nil {
+		e := toPublic(err, a.mask)
+		e.Path, e.Locations = path, n.locs
+		a.errs = append(a.errs, e)
+	}
+	return nil, !nonNull(n.typ)
+}
+
+func nonNull(t *ast.Type) bool { return t != nil && t.NonNull }
+
+func (a *assembler) root(nodes []*respNode) (*ordered, bool) {
+	out := &ordered{}
+	for _, n := range nodes {
+		path := []any{n.key}
+		var v any
+		ok := true
+		switch n.kind {
+		case respTypename:
+			v = n.parent
+		case respIntrospection:
+			v = a.st.e.introspect(n, a.st.plan.vars)
+		case respLookup:
+			v, ok = a.lookup(n, path)
+		case respConnection:
+			v, ok = a.connection(n, a.st.states[n.set], "", path)
+		}
+		if !ok {
+			return nil, false
+		}
+		out.add(n.key, v)
+	}
+	return out, true
+}
+
+func (a *assembler) lookup(n *respNode, path []any) (any, bool) {
+	state := a.st.states[n.set]
+	if state.err != nil {
+		return a.fail(n, path, state.err)
+	}
+	row := state.byKey[sqlrepo.KeyString(n.set.key)]
+	if row == nil {
+		return nil, true
+	}
+	return a.objectOrFail(n, row, path)
+}
+
+func (a *assembler) objectOrFail(n *respNode, row *rowData, path []any) (any, bool) {
+	obj, ok := a.object(n.children, row, path)
+	if !ok {
+		return a.fail(n, path, nil)
+	}
+	return obj, true
+}
+
+// object は 1 行分のオブジェクトを組み立てる。false なら Non-Null のフィールドが null になったので、このオブジェクト自体が null。
+func (a *assembler) object(nodes []*respNode, row *rowData, path []any) (*ordered, bool) {
+	out := &ordered{}
+	for _, n := range nodes {
+		v, ok := a.field(n, row, extend(path, n.key))
+		if !ok {
+			return nil, false
+		}
+		out.add(n.key, v)
+	}
+	return out, true
+}
+
+func (a *assembler) field(n *respNode, row *rowData, path []any) (any, bool) {
+	switch n.kind {
+	case respTypename:
+		return n.parent, true
+	case respDenied:
+		return a.fail(n, path, n.denied)
+	case respValue:
+		res := row.vals[n.value]
+		if res.err != nil {
+			return a.fail(n, path, res.err)
+		}
+		v, err := a.serialize(n.typ, res.v)
+		if err != nil {
+			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: %w", n.parent, n.name, err)})
+		}
+		if v == nil && nonNull(n.typ) {
+			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: non-null field resolved to null", n.parent, n.name)})
+		}
+		return v, true
+	case respBelongsTo, respList, respConnection:
+		state := a.st.states[n.set]
+		if state.err != nil {
+			return a.fail(n, path, state.err)
+		}
+		pk := row.vals[n.rel.parentKey]
+		if pk.err != nil {
+			return a.fail(n, path, pk.err)
+		}
+		k, present := plainKey(pk.v)
+		if !present {
+			if n.kind == respBelongsTo {
+				return nil, true // BelongsToOpt の外部キーが NULL
+			}
+			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: parent key is nil", n.parent, n.name)})
+		}
+		ks := sqlrepo.KeyString(k)
+		switch n.kind {
+		case respBelongsTo:
+			child := state.byKey[ks]
+			if child == nil {
+				if nonNull(n.typ) {
+					return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: related %s row %s not found", n.parent, n.name, n.set.table.name, ks)})
+				}
+				return nil, true
+			}
+			return a.objectOrFail(n, child, path)
+		case respList:
+			return a.list(n, n.typ, state.byParent[ks], path, func(r *rowData, p []any) (any, bool) {
+				obj, ok := a.object(n.children, r, p)
+				return obj, ok
+			})
+		default:
+			return a.connection(n, state, ks, path)
+		}
+	}
+	return nil, true
+}
+
+// list はリストを組み立てる。要素が null になり、要素型が Non-Null なら、リスト自体を null にする。
+func (a *assembler) list(n *respNode, t *ast.Type, rows []*rowData, path []any, elem func(*rowData, []any) (any, bool)) (any, bool) {
+	out := make([]any, len(rows))
+	elemNonNull := t != nil && t.Elem != nil && t.Elem.NonNull
+	for i, r := range rows {
+		v, ok := elem(r, extend(path, i))
+		if !ok {
+			if elemNonNull {
+				return a.fail(n, path, nil)
+			}
+			v = nil
+		}
+		out[i] = v
+	}
+	return out, true
+}
+
+func (a *assembler) connection(n *respNode, state *setState, ks string, path []any) (any, bool) {
+	if state.err != nil {
+		return a.fail(n, path, state.err)
+	}
+	rows := state.byParent[ks]
+	order := n.set.page.order
+	out := &ordered{}
+	for _, c := range n.children {
+		cpath := extend(path, c.key)
+		var v any
+		ok := true
+		switch c.kind {
+		case respTypename:
+			v = c.parent
+		case respTotalCount:
+			if state.totalErr != nil {
+				v, ok = a.fail(c, cpath, state.totalErr)
+			} else {
+				v = state.total[ks]
+			}
+		case respNodes:
+			v, ok = a.list(c, c.typ, rows, cpath, func(r *rowData, p []any) (any, bool) {
+				obj, ok := a.object(c.children, r, p)
+				return obj, ok
+			})
+		case respEdges:
+			v, ok = a.list(c, c.typ, rows, cpath, func(r *rowData, p []any) (any, bool) {
+				edge := &ordered{}
+				for _, ec := range c.children {
+					switch ec.kind {
+					case respTypename:
+						edge.add(ec.key, ec.parent)
+					case respCursor:
+						edge.add(ec.key, encodeCursor(r.raw, order))
+					case respEdgeNode:
+						obj, ok := a.object(ec.children, r, extend(p, ec.key))
+						if !ok {
+							if nonNull(ec.typ) {
+								return nil, false
+							}
+							edge.add(ec.key, nil)
+							continue
+						}
+						edge.add(ec.key, obj)
+					}
+				}
+				return edge, true
+			})
+		case respPageInfo:
+			pi := &ordered{}
+			for _, pc := range c.children {
+				switch pc.kind {
+				case respTypename:
+					pi.add(pc.key, pc.parent)
+				case respHasNext:
+					pi.add(pc.key, state.hasNext[ks])
+				case respEndCursor:
+					if len(rows) == 0 {
+						pi.add(pc.key, nil)
+					} else {
+						pi.add(pc.key, encodeCursor(rows[len(rows)-1].raw, order))
+					}
+				}
+			}
+			v = pi
+		}
+		if !ok {
+			return a.fail(n, path, nil)
+		}
+		out.add(c.key, v)
+	}
+	return out, true
+}
+
+// ==== スカラーの出力変換 ====
+
+// serialize は Go の値を GraphQL のスカラー・列挙型の値に変換する。
+// Maybe（結果なし）と nil ポインタは null になる。
+func (a *assembler) serialize(t *ast.Type, v any) (any, error) {
+	rv := reflect.ValueOf(v)
+	if rv.IsValid() {
+		if _, ok := maybeElem(rv.Type()); ok {
+			if !rv.FieldByName("OK").Bool() {
+				return nil, nil
+			}
+			rv = rv.FieldByName("Val")
+		}
+	}
+	for rv.IsValid() && rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, nil
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil, nil
+	}
+	name := t.Name()
+	k := rv.Kind()
+	switch name {
+	case "String":
+		if k == reflect.String {
+			return rv.String(), nil
+		}
+	case "ID":
+		switch {
+		case k == reflect.String:
+			return rv.String(), nil
+		case k >= reflect.Int && k <= reflect.Int64:
+			return strconv.FormatInt(rv.Int(), 10), nil
+		}
+	case "Int":
+		if k >= reflect.Int && k <= reflect.Int64 {
+			n := rv.Int()
+			if n > math.MaxInt32 || n < math.MinInt32 {
+				return nil, fmt.Errorf("Int cannot represent %d (32-bit)", n)
+			}
+			return n, nil
+		}
+	case "Float":
+		if k == reflect.Float32 || k == reflect.Float64 {
+			f := rv.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, fmt.Errorf("Float cannot represent %v", f)
+			}
+			return f, nil
+		}
+	case "Boolean":
+		if k == reflect.Bool {
+			return rv.Bool(), nil
+		}
+	default:
+		def := a.st.e.reg.schema.Types[name]
+		if def != nil && def.Kind == ast.Enum {
+			if k != reflect.String {
+				break
+			}
+			s := rv.String()
+			if def.EnumValues.ForName(s) == nil {
+				return nil, fmt.Errorf("enum %s has no value %q", name, s)
+			}
+			return s, nil
+		}
+		if fn := a.st.e.reg.scalars[name]; fn != nil {
+			return fn(rv.Interface())
+		}
+	}
+	return nil, fmt.Errorf("%s cannot represent Go type %s", name, rv.Type())
+}

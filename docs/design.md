@@ -1066,6 +1066,22 @@ server:
 - `gqllite/gqltest`: I/O の記録、`CheckIsolation`、`BatchContract`
 - MySQL の結合テストを動かす CI
 
+### v0.1 の実装メモ（設計との差分）
+
+v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分と、実装して決めた細部は次のとおり。
+
+| 項目 | 実装 |
+|---|---|
+| エンジンの作成 | `gqllite.New(reg, store, cfg, logger)`。`reg` の検証（§6.5・§15.1）はここでまとめて行い、問題をすべて列挙して返す |
+| DB との照合（§6.5） | `Config` の `VerifySchemaOnStartup` ではなく、明示的に呼ぶ `Engine.VerifyDatabase(ctx, inspector)` にした（`*sqlrepo.Repo` が `information_schema.COLUMNS` を読む）。照合するのは**計画に入りうる列**（公開フィールド・計算の入力・キー・並び順）だけで、`DeriveRow` で宣言していない列は対象外（そもそも取得しない）。サンプルサーバーは起動時に呼び、列が無ければ起動しない |
+| 観測（§16） | `Hooks{OnFetch, OnBatch}`。`gqltest.Record` がこれを使う。ログの `sql_count` は Store の呼び出し回数（`Fetch`・`CountBy`・`Count`） |
+| 取得のまとめ方 | 同じ階層で「種類（キー検索・リスト・親ごとのページ・Query 直下の一覧）× テーブル × キー列 × 並び順・ページ条件」が同じ集合を 1 回の取得にまとめる（列とキーは和集合）。たとえば `carrier(id: "1")` と `carrier(id: "2")` は 1 つの `IN` になる |
+| `first: 0` | 行は返さず、`totalCount` と `hasNextPage`（1 件だけ取得して判定）は返す |
+| Batch の結果 | 要求していないキーの結果は捨てて警告ログを出す。期限を過ぎてから返った結果は使わない（`TIMEOUT`） |
+| 外部サービスの例 | `graph.ETABatch(client)` として公開し、`gqltest.BatchContract` で単体検証できるようにした |
+| サンプル | §12 の Carrier に、`status`（enum）・`battery`・`mountedDrone`（`BelongsToOpt`）・`drones`（Connection）・`pilots`（リスト）・`internalSecretCode`（`RequireRole`）・`Drone.batteryLevel`・`Query.drone` を加えた |
+| 未実装（v0.1 の範囲外のまま） | コード生成、引数付きの計算フィールド、`LoadEach`、`Unscoped`、`gqllite explain`、要約エラー（R4）、null 伝播で消える枝の取得の省略（R5） |
+
 ### v0.2
 
 - コード生成（任意）: スキーマからフィールド名の定数、`DeriveRow` 用の専用入力型（例：`CarrierCanDispatchInput`）を生成し、未宣言の入力へのアクセスをコンパイル時に防ぐ

@@ -11,12 +11,12 @@ type Config struct {
 	// 負荷制限（SQL 実行前に QueryPlan の段階で検証する）
 	MaxDepth        int // 最大ネスト深さ（introspection のフィールドは数えない）
 	MaxAliases      int // 1 クエリあたりの最大エイリアス数
-	MaxPageSize     int // first の上限（@paginate(maxFirst) とは小さいほうが有効になる）
-	DefaultPageSize int // first 省略時の件数（@paginate(defaultFirst) が優先）
+	MaxPageSize     int // first の上限（ListOption の MaxFirst とは小さいほうが有効になる）
+	DefaultPageSize int // first 省略時の件数（ListOption の DefaultFirst が優先）
 
-	// MySQL
-	BatchSize     int // IN 句 1 回あたりの最大キー数（プレースホルダ数の上限対策）
-	DBConcurrency int // 1 階層内で並列に発行する SQL の数
+	// I/O
+	DBConcurrency int // 1 階層・1 段の中で並列に実行する取得（SQL・Batch）の数
+	BatchMaxKeys  int // Batch 1 回あたりのキー数の既定値（BatchOption の MaxKeys が優先）
 
 	// 実行
 	QueryTimeout time.Duration
@@ -41,8 +41,8 @@ func DefaultConfig() Config {
 		MaxAliases:           15,
 		MaxPageSize:          100,
 		DefaultPageSize:      20,
-		BatchSize:            500,
 		DBConcurrency:        4,
+		BatchMaxKeys:         1000,
 		QueryTimeout:         10 * time.Second,
 		ASTCacheSize:         1000,
 		IntrospectionEnabled: false,
@@ -71,8 +71,8 @@ func (c Config) Validate() error {
 		"MaxAliases":      c.MaxAliases,
 		"MaxPageSize":     c.MaxPageSize,
 		"DefaultPageSize": c.DefaultPageSize,
-		"BatchSize":       c.BatchSize,
 		"DBConcurrency":   c.DBConcurrency,
+		"BatchMaxKeys":    c.BatchMaxKeys,
 	}
 	for name, v := range positive {
 		if v <= 0 {
@@ -81,9 +81,6 @@ func (c Config) Validate() error {
 	}
 	if c.DefaultPageSize > c.MaxPageSize {
 		return fmt.Errorf("gqllite: config DefaultPageSize (%d) exceeds MaxPageSize (%d)", c.DefaultPageSize, c.MaxPageSize)
-	}
-	if c.BatchSize > 10000 {
-		return fmt.Errorf("gqllite: config BatchSize %d is too large for MySQL placeholders", c.BatchSize)
 	}
 	if c.QueryTimeout <= 0 {
 		return fmt.Errorf("gqllite: config QueryTimeout must be > 0")

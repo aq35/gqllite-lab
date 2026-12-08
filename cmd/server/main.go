@@ -1,22 +1,28 @@
-// サンプルサーバー。
+// Carrier サンプルのサーバー。
 //
+//	mysql -u gqllite -p gqllite < example/carrier/db/schema.sql
+//	mysql -u gqllite -p gqllite < example/carrier/db/seed.sql
 //	GQLLITE_MYSQL_DSN='gqllite:gqllite@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC' go run ./cmd/server
+//
+// http://localhost:8080/playground で GraphiQL が開く（GQLLITE_ENV=production では無効）。
 package main
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/jmoiron/sqlx"
 
-	gqllitelab "github.com/aq35/gqllite-lab"
-	"github.com/aq35/gqllite-lab/internal/gqllite"
+	carrier "github.com/aq35/gqllite-lab/example/carrier"
+	"github.com/aq35/gqllite-lab/example/carrier/fixture"
+	"github.com/aq35/gqllite-lab/example/carrier/graph"
+	"github.com/aq35/gqllite-lab/gqllite"
+	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
 )
 
 func main() {
@@ -36,13 +42,12 @@ func run(logger *slog.Logger) error {
 	if addr == "" {
 		addr = ":8080"
 	}
-
 	cfg := gqllite.DefaultConfig()
 	if os.Getenv("GQLLITE_ENV") != "production" {
 		cfg = gqllite.DevelopmentConfig()
 	}
 
-	db, err := sql.Open("mysql", dsn)
+	db, err := sqlx.Open("mysql", dsn)
 	if err != nil {
 		return err
 	}
@@ -53,34 +58,28 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("mysql: %w", err)
 	}
 
-	cat, err := gqllite.LoadCatalog(gqllitelab.SchemaSDL, Resolvers())
+	reg, err := gqllite.NewRegistry(carrier.SchemaSDL)
 	if err != nil {
 		return err
 	}
-	exec, err := gqllite.NewExecutor(cat, gqllite.NewSQLDB(db), cfg, logger)
+	// サンプルなので ETA サービスは偽物を使う
+	graph.Register(reg, fixture.ETA())
+	repo := sqlrepo.NewRepo(db, 500)
+	eng, err := gqllite.New(reg, repo, cfg, logger)
 	if err != nil {
 		return err
 	}
-	h := gqllite.NewHandler(exec, gqllite.HeaderAuthenticator(), logger)
+	// 登録した列を information_schema と照合する（読み取りのみ）。列が無ければ起動しない
+	warnings, err := eng.VerifyDatabase(ctx, repo)
+	for _, w := range warnings {
+		logger.Warn("schema check", "detail", w)
+	}
+	if err != nil {
+		return err
+	}
+	h := gqllite.NewHandler(eng, gqllite.HeaderAuthenticator(), logger)
 
 	logger.Info("listening", "addr", addr, "endpoint", cfg.EndpointPath, "playground", cfg.PlaygroundEnabled)
 	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
 	return srv.ListenAndServe()
-}
-
-// Resolvers は @requires 付きフィールドのカスタムリゾルバ。
-func Resolvers() map[string]gqllite.ResolverFunc {
-	return map[string]gqllite.ResolverFunc{
-		"Carrier.statusLabel": func(ctx context.Context, row gqllite.RequiredRow, _ map[string]any) (any, error) {
-			status, err := row.String("status")
-			if err != nil {
-				return nil, err
-			}
-			speed, err := row.Float64("speed_kmh")
-			if err != nil {
-				return nil, err
-			}
-			return fmt.Sprintf("%s (%.1f km/h)", strings.ToLower(status), speed), nil
-		},
-	}
 }

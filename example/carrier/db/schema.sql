@@ -1,5 +1,5 @@
--- gqllite サンプル用テーブル（MySQL 8.0）
--- すべてのテーブルに tenant_id を持たせ、行スコープ認可の対象にする。
+-- Carrier サンプルのテーブル（MySQL 8.0）。gqllite は DDL を実行しない。マイグレーションはアプリ側の責務。
+-- すべてのテーブルに tenant_id を持たせ、行スコープ認可（WHERE tenant_id = ?）の対象にする。
 
 DROP TABLE IF EXISTS pilots;
 DROP TABLE IF EXISTS drones;
@@ -9,8 +9,11 @@ CREATE TABLE carriers (
   id                   BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
   tenant_id            VARCHAR(64)  NOT NULL,
   name                 VARCHAR(255) NOT NULL,
+  code                 VARCHAR(32)  NOT NULL,
   status               VARCHAR(32)  NOT NULL,
-  speed_kmh            DOUBLE       NOT NULL,
+  battery_pct          INT          NOT NULL,
+  lat                  DOUBLE       NOT NULL,
+  lng                  DOUBLE       NOT NULL,
   created_at           DATETIME(6)  NOT NULL,
   mounted_drone_id     BIGINT       NULL,
   internal_secret_code VARCHAR(64)  NULL,

@@ -8,7 +8,7 @@ import (
 )
 
 // introspection は DB を使わないので、深さ優先でその場で解決する。
-// 内部用ディレクティブ（@table など）は結果から除外する。
+// 公開スキーマに内部ディレクティブは無いので、隠すのは未対応の @defer だけ。
 
 type introVal struct {
 	typ string // __Schema / __Type / __Field / __InputValue / __EnumValue / __Directive
@@ -29,43 +29,42 @@ type inputValue struct {
 }
 
 type introspector struct {
-	e *Executor
-	p *planner
+	schema *ast.Schema
+	p      *planner
 }
 
-func (e *Executor) introspect(f *FieldPlan, vars map[string]any) (*outNode, error) {
-	in := &introspector{e: e, p: &planner{cat: e.cat, vars: vars}}
-	sets := make([]ast.SelectionSet, 0, len(f.AST))
-	for _, fld := range f.AST {
+func (e *Engine) introspect(n *respNode, vars map[string]any) any {
+	in := &introspector{schema: e.reg.schema, p: &planner{reg: e.reg, vars: vars}}
+	sets := make([]ast.SelectionSet, 0, len(n.ast))
+	for _, fld := range n.ast {
 		sets = append(sets, fld.SelectionSet)
 	}
-	switch f.Name {
+	switch n.name {
 	case "__schema":
-		return in.object(introVal{typ: "__Schema", val: e.cat.Schema}, sets), nil
+		return in.object(introVal{typ: "__Schema", val: in.schema}, sets)
 	case "__type":
-		name, _ := f.Args["name"].(string)
-		def := e.cat.Schema.Types[name]
+		name, _ := n.args["name"].(string)
+		def := in.schema.Types[name]
 		if def == nil {
-			return nil, nil
+			return nil
 		}
-		return in.object(introVal{typ: "__Type", val: introType{def: def}}, sets), nil
+		return in.object(introVal{typ: "__Type", val: introType{def: def}}, sets)
 	}
-	return nil, nil
+	return nil
 }
 
-func (in *introspector) object(v introVal, sets []ast.SelectionSet) *outNode {
-	schema := in.e.cat.Schema
+func (in *introspector) object(v introVal, sets []ast.SelectionSet) *ordered {
+	schema := in.schema
 	def := schema.Types[v.typ]
-	node := &outNode{}
+	node := &ordered{}
 	for _, g := range in.p.collect(def, sets) {
 		f0 := g.fields[0]
-		idx := node.addKey(g.key)
 		if f0.Name == "__typename" {
-			node.vals[idx] = v.typ
+			node.add(g.key, v.typ)
 			continue
 		}
 		res := in.field(v, f0.Name, f0.ArgumentMap(in.p.vars))
-		node.vals[idx] = in.complete(res, childSets(g))
+		node.add(g.key, in.complete(res, childSets(g)))
 	}
 	return node
 }
@@ -75,15 +74,15 @@ func (in *introspector) complete(v any, sets []ast.SelectionSet) any {
 	case introVal:
 		return in.object(x, sets)
 	case []introVal:
-		lst := &outNode{list: true, vals: make([]any, len(x))}
+		lst := make([]any, len(x))
 		for i, it := range x {
-			lst.vals[i] = in.object(it, sets)
+			lst[i] = in.object(it, sets)
 		}
 		return lst
 	case []string:
-		lst := &outNode{list: true, vals: make([]any, len(x))}
+		lst := make([]any, len(x))
 		for i, s := range x {
-			lst.vals[i] = s
+			lst[i] = s
 		}
 		return lst
 	}
@@ -91,7 +90,7 @@ func (in *introspector) complete(v any, sets []ast.SelectionSet) any {
 }
 
 func (in *introspector) field(v introVal, name string, args map[string]any) any {
-	schema := in.e.cat.Schema
+	schema := in.schema
 	includeDeprecated, _ := args["includeDeprecated"].(bool)
 
 	switch obj := v.val.(type) {
@@ -298,7 +297,7 @@ func (in *introspector) typeRef(t *ast.Type) introType {
 	if t.NonNull || t.Elem != nil {
 		return introType{wrap: t}
 	}
-	return introType{def: in.e.cat.Schema.Types[t.NamedType]}
+	return introType{def: in.schema.Types[t.NamedType]}
 }
 
 func argValues(args ast.ArgumentDefinitionList, includeDeprecated bool) []introVal {
@@ -327,4 +326,19 @@ func nullStr(s string) any {
 		return nil
 	}
 	return s
+}
+
+// hiddenDirectives は introspection から隠すディレクティブ（実行エンジンが対応していない @defer）。
+var hiddenDirectives = map[string]bool{"defer": true}
+
+func strArg(d *ast.Directive, name, def string) string {
+	if a := d.Arguments.ForName(name); a != nil && a.Value != nil {
+		return a.Value.Raw
+	}
+	if dd := d.Definition; dd != nil {
+		if ad := dd.Arguments.ForName(name); ad != nil && ad.DefaultValue != nil {
+			return ad.DefaultValue.Raw
+		}
+	}
+	return def
 }
