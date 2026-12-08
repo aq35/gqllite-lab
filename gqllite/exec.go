@@ -113,7 +113,10 @@ type FetchEvent struct {
 	Keys    []any
 	Rows    int
 	Err     error
+	Start   time.Time
 	Elapsed time.Duration
+	// Ctx はリクエストの context（OnRequest が返したもの）。トレースの親スパンを取り出すのに使う
+	Ctx context.Context
 }
 
 // BatchEvent は Batch 関数の呼び出し 1 回の記録。
@@ -122,17 +125,84 @@ type BatchEvent struct {
 	Each     bool // LoadEach
 	Name     string
 	Scope    string
-	Keys     []any         // 渡したキー
-	Returned []any         // 返ってきたキー（Values と Errors。要求していないキーも含む）
-	Err      error         // 呼び出し全体のエラー
+	Keys     []any // 渡したキー
+	Returned []any // 返ってきたキー（Values と Errors。要求していないキーも含む）
+	Err      error // 呼び出し全体のエラー
+	Start    time.Time
 	Elapsed  time.Duration // 呼び出しにかかった時間
+	Ctx      context.Context
+}
+
+// RequestInfo はリクエストの始まりに分かること。
+type RequestInfo struct {
+	OperationName string
+	Query         string // Persisted Query のハッシュだけのリクエストでは空
+	PersistedHash string
+	Principal     *Principal
 }
 
 // Hooks は実行の観測点。テスト（gqltest）とメトリクスに使う。呼び出しは並行に起こりうる。
 type Hooks struct {
 	OnFetch func(FetchEvent)
 	OnBatch func(BatchEvent)
+	// OnRequest はリクエストの始まりに呼ばれる。返した context で実行し（FetchEvent.Ctx などに渡る）、
+	// 終わりに done を呼ぶ（Response は Stats と Errors を含む）。トレースのスパンを張るのに使う
+	OnRequest func(ctx context.Context, info RequestInfo) (context.Context, func(*Response))
 }
+
+// CombineHooks は複数のフックをまとめる（gqltest の記録と OpenTelemetry を同時に使うときなど）。呼ぶ順は引数の順。
+func CombineHooks(hs ...Hooks) Hooks {
+	var out Hooks
+	var fetch []func(FetchEvent)
+	var batch []func(BatchEvent)
+	var req []func(context.Context, RequestInfo) (context.Context, func(*Response))
+	for _, h := range hs {
+		if h.OnFetch != nil {
+			fetch = append(fetch, h.OnFetch)
+		}
+		if h.OnBatch != nil {
+			batch = append(batch, h.OnBatch)
+		}
+		if h.OnRequest != nil {
+			req = append(req, h.OnRequest)
+		}
+	}
+	if len(fetch) > 0 {
+		out.OnFetch = func(ev FetchEvent) {
+			for _, f := range fetch {
+				f(ev)
+			}
+		}
+	}
+	if len(batch) > 0 {
+		out.OnBatch = func(ev BatchEvent) {
+			for _, f := range batch {
+				f(ev)
+			}
+		}
+	}
+	if len(req) > 0 {
+		out.OnRequest = func(ctx context.Context, info RequestInfo) (context.Context, func(*Response)) {
+			dones := make([]func(*Response), 0, len(req))
+			for _, f := range req {
+				var d func(*Response)
+				ctx, d = f(ctx, info)
+				if d != nil {
+					dones = append(dones, d)
+				}
+			}
+			return ctx, func(r *Response) {
+				for i := len(dones) - 1; i >= 0; i-- {
+					dones[i](r)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Hooks は設定済みのフックを返す（CombineHooks で追加するときに使う）。
+func (e *Engine) Hooks() Hooks { return e.hooks }
 
 // ==== Engine ====
 
@@ -202,6 +272,14 @@ type ExecOptions struct {
 // ExecuteWith は Execute にオプションを付けたもの。
 func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Request, opts ExecOptions) *Response {
 	resp := &Response{}
+	if h := e.hooks.OnRequest; h != nil {
+		hash, _ := persistedHash(req.Extensions)
+		var done func(*Response)
+		ctx, done = h(ctx, RequestInfo{OperationName: req.OperationName, Query: req.Query, PersistedHash: hash, Principal: principal})
+		if done != nil {
+			defer func() { done(resp) }()
+		}
+	}
 	var dbg *debugCollector
 	if opts.Debug && e.cfg.DebugEnabled && (e.cfg.DebugRole == "" || principal.HasRole(e.cfg.DebugRole)) {
 		dbg = newDebugCollector()
@@ -678,7 +756,8 @@ func plainKey(v any) (any, bool) {
 
 func (st *execState) hookFetch(ev FetchEvent) {
 	st.fetches.Add(1)
-	ev.Level = st.level
+	ev.Level, ev.Ctx = st.level, st.ctx
+	ev.Start = time.Now().Add(-ev.Elapsed)
 	st.dbg.fetch(ev)
 	if h := st.e.hooks.OnFetch; h != nil {
 		h(ev)
@@ -961,7 +1040,7 @@ func (st *execState) callBatch(g *batchGroup, keys []any) {
 		err = ctx.Err() // 期限を過ぎてから返った結果は使わない
 	}
 	if h := st.e.hooks.OnBatch; h != nil || st.dbg != nil {
-		ev := BatchEvent{Level: st.level, Each: g.def.each, Name: g.def.name, Scope: st.scope.ID(), Keys: keys, Err: err, Elapsed: time.Since(start)}
+		ev := BatchEvent{Level: st.level, Each: g.def.each, Name: g.def.name, Scope: st.scope.ID(), Keys: keys, Err: err, Start: start, Elapsed: time.Since(start), Ctx: st.ctx}
 		for k := range vals {
 			ev.Returned = append(ev.Returned, k)
 		}
