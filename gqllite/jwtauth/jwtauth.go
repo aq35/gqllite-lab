@@ -56,6 +56,10 @@ type Config struct {
 	// 偽のトークン・期限切れのトークンは常に 401。
 	AllowAnonymous bool
 
+	// Claims は検証済みのクレームから Principal を仕上げる（アプリの主体を Principal.Data に入れる、
+	// token_use などアプリ固有のクレームを検査する）。エラーを返すと 401。署名・期限・iss・aud の検証の後に呼ぶ。
+	Claims func(claims map[string]any, p *gqllite.Principal) error
+
 	now func() time.Time // テスト用
 }
 
@@ -164,7 +168,13 @@ func (v *verifier) verify(ctx context.Context, raw string) (*gqllite.Principal, 
 		return nil, fmt.Errorf("jwtauth: claim %q is missing", v.cfg.TenantClaim)
 	}
 	sub, _ := claims[v.cfg.SubjectClaim].(string)
-	return &gqllite.Principal{Subject: sub, TenantID: tenant, Roles: roles(claims[v.cfg.RolesClaim])}, nil
+	p := &gqllite.Principal{Subject: sub, TenantID: tenant, Roles: roles(claims[v.cfg.RolesClaim])}
+	if v.cfg.Claims != nil {
+		if err := v.cfg.Claims(claims, p); err != nil {
+			return nil, fmt.Errorf("jwtauth: %w", err)
+		}
+	}
+	return p, nil
 }
 
 func roles(v any) []string {

@@ -16,6 +16,10 @@ type Principal struct {
 	Subject  string
 	TenantID string
 	Roles    []string
+	// Data はアプリの主体（Cognito のクレームから作った値など）。gqllite は読まず、Policy・Permissions・
+	// RootValue・取得元（req.Principal.Data）にそのまま渡す。計画のキャッシュのキーには入らないので、
+	// フィールドの可否（計画）に影響する情報は Roles か Permissions に出すこと。
+	Data any
 }
 
 // HasRole はロールを持っているか（nil でも安全に呼べる）。

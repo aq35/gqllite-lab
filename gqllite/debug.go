@@ -20,6 +20,14 @@ type Debug struct {
 	Levels   []DebugLevel       `json:"levels"`
 	SQL      []DebugSQL         `json:"sql"`
 	Warnings []string           `json:"warnings"`
+	Access   []DebugAccess      `json:"access,omitempty"`
+}
+
+// DebugAccess は Policy の判定 1 つ（リクエストごとに 1 回）。
+type DebugAccess struct {
+	Policy string `json:"policy"`
+	Access string `json:"access"` // all / none / keys[...]
+	Error  string `json:"error,omitempty"`
 }
 
 // DebugSet は取得計画の objectSet 1 つ分。
@@ -123,11 +131,14 @@ func (d *debugCollector) plan(p *queryPlan) {
 		return
 	}
 	d.out.Depth, d.out.Aliases, d.out.Cost = p.depth, p.aliases, p.cost
-	origins := map[originKind]string{originLookup: "lookup", originList: "list", originRelation: "relation", originNested: "nested"}
+	origins := map[originKind]string{originLookup: "lookup", originList: "list", originRelation: "relation", originNested: "nested", originSource: "source"}
 	for _, s := range p.sets {
 		ds := DebugSet{ID: s.id, Level: s.level, Type: s.obj.gqlName, Origin: origins[s.origin], Columns: s.cols, EstRows: p.rows[s]}
 		if s.table != nil {
 			ds.Table = s.table.name
+		}
+		if s.src != nil {
+			ds.Table = s.src.String()
 		}
 		if s.rel != nil {
 			ds.Origin = fmt.Sprintf("%s from set %d", origins[s.origin], s.parent.id)
@@ -152,6 +163,15 @@ func (d *debugCollector) plan(p *queryPlan) {
 		}
 		d.out.Sets = append(d.out.Sets, ds)
 	}
+}
+
+func (d *debugCollector) access(policy string, acc Access, err error) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.out.Access = append(d.out.Access, DebugAccess{Policy: policy, Access: acc.String(), Error: errString(err)})
 }
 
 func (d *debugCollector) levelDone(n int, elapsed time.Duration, pruned int) {

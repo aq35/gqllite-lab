@@ -2,7 +2,7 @@
 
 Query 専用・gqlgen 非依存の GraphQL 実行エンジン（Go + MySQL 8.0 / PostgreSQL）。構文解析と検証だけ [vektah/gqlparser](https://github.com/vektah/gqlparser) を使う。
 
-- 設計書: [docs/design.md](docs/design.md)（v0.3。実装状況は §18 の実装メモ）
+- 設計書: [docs/design.md](docs/design.md)（v0.4。実装状況は §18 の実装メモ、サービス由来の Query とリソース認可は §20）
 - 公開スキーマは純粋な API 契約（内部ディレクティブなし）。DB の列・依存関係・計算・外部サービスの一括取得・権限は、Go コードで宣言的に登録する
 
 ```go
@@ -44,6 +44,19 @@ v0.3 で加えたもの。
 | JWT 認証 | `jwtauth.New(jwtauth.Config{Issuer: ..., Audience: ..., JWKSURL: ...})` |
 | エンジン内部 | 計画のキャッシュ、同じエラーの要約（`extensions.affectedCount`）、null になると確定した行の子を取得しない |
 
+v0.4（issue #2）で加えたもの。DB を持たないサービスからの読み取りを、SQL と同じ保証で公開する（`example/drone`）。
+
+| 機能 | 例 |
+|---|---|
+| 主体から作る値 | `q.Field("viewer", gqllite.RootValue(func(ctx context.Context, p *gqllite.Principal) (Viewer, error) {...}))` |
+| ID で単件・一覧（サービス） | `gqllite.LookupFrom(droneItems, "id")`・`gqllite.ListFrom(droneList)`（`NewItemSource`・`NewListSource`） |
+| 親ごとの一覧（サービス） | `d.Field("flights", gqllite.HasManyFrom(droneID, flights))`（親のキーとページ条件をまとめて 1 回。親ごとの hasNext・cursor・totalCount） |
+| リソース単位の認可 | `policy := gqllite.NewPolicy("drone.visible", fn)` → SQL は `gqllite.RestrictTable(drones, droneID, policy)`、サービスは `.Restrict(keyOf, policy)`。一覧・単件・リレーション・件数に同じ判定 |
+| フィールドの権限 | `r.Permissions(fn)` と `gqllite.RequirePermission("drone.maintenance:read")` |
+| リクエスト内の再利用 | 同じリクエストでは `Batch`・`ItemSource` の同じキーを 1 回だけ取る（スナップショットの版がそろう） |
+| エラーの変換 | `eng.SetErrorMapper(func(ctx context.Context, err error) *gqllite.Error {...})`（コード・パラメータ・request_id。原因は出さない） |
+| アプリの主体 | `Principal.Data`、`jwtauth.Config.Claims`（Cognito の例: `example/drone/cognito`） |
+
 公開フィールドに必要な列（計算の入力を含む）だけを `SELECT` し、同じ条件の取得はエイリアスや位置をまたいでまとめる。
 I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1 にならない）。
 
@@ -60,7 +73,9 @@ I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1
 | `gqllite/otelgqllite` | OpenTelemetry のトレース（本体は OpenTelemetry に依存しない） |
 | `gqllite/jwtauth` | JWT（HMAC・RSA・ECDSA・JWKS）を検証する `Authenticator` |
 | `example/carrier` | サンプル: 公開スキーマ、`domain`（純粋関数・標準ライブラリのみ）、`eta`・`licensing`・`weather`（外部サービス）、`graph`（登録＝唯一の接着層）、`db`（DDL とシード） |
-| `cmd/server` | サンプルサーバー |
+| `example/drone` | DB を持たないサンプル: `fleet`（メモリ上のサービス）、`authz`（主体・Guard・権限表）、`apperr`、`cognito`、`domain`、`graph`（登録と受け入れテスト） |
+| `cmd/server` | サンプルサーバー（Carrier） |
+| `cmd/droneserver` | DB 不要のドローン読み取り API（`X-Demo-User: admin` / `op1` などで試せる） |
 
 ## 動かし方
 
@@ -69,6 +84,8 @@ mysql gqllite < example/carrier/db/schema.sql
 mysql gqllite < example/carrier/db/seed.sql
 GQLLITE_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC' go run ./cmd/server
 ```
+
+DB なしのドローンのサンプルは `go run ./cmd/droneserver`（:8081）。`-H 'X-Demo-User: op1'` で担当機体だけが見える。
 
 PostgreSQL なら `psql gqllite -f example/carrier/db/schema_postgres.sql -f example/carrier/db/seed.sql` で作り、`GQLLITE_PG_DSN='postgres://user:pass@127.0.0.1:5432/gqllite?sslmode=disable'` を渡す。
 

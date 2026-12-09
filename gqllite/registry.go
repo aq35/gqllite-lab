@@ -24,8 +24,11 @@ type Registry struct {
 	rootSeq []string
 	scalars map[string]func(any) (any, error)
 	errs    []error
-	columns []*node     // validate で集めた、使われているすべての列
-	batches []*batchDef // validate で集めた、使われているすべての Batch / LoadEach
+	columns []*node      // validate で集めた、使われているすべての列
+	batches []*batchDef  // validate で集めた、使われているすべての Batch / LoadEach
+	sources []*sourceDef // NewItemSource・NewListSource で登録した取得元
+	permFn  func(p *Principal, perm string) bool
+	perms   []string // validate で集めた RequirePermission の権限名（並べ替え済み）
 }
 
 // NewRegistry は公開スキーマ（SDL）を読み込む。スキーマには gqllite 独自のディレクティブを書かない。
@@ -72,6 +75,9 @@ type tableDef struct {
 	repo     *sqlrepo.Table
 	object   *objectDef
 	unscoped string // 共有テーブルにした理由（NewUnscopedTable）
+
+	policy    *Policy // RestrictTable
+	policyKey *node
 }
 
 // Table は DB のテーブルと、その行の形を表す Go の構造体 T の対応。
@@ -129,6 +135,7 @@ type fieldDef struct {
 	value *node
 	rel   *relation
 	role  string
+	perm  string // RequirePermission
 }
 
 // Object は GraphQL のオブジェクト型と Table[T] の対応。
@@ -208,6 +215,7 @@ const (
 	relHasMany
 	relNested // 親の値（Go の値）を BindSource のオブジェクトとして書く
 	relOneOf  // 判別値で参照先のテーブル（型）を選ぶ（Union / Interface）
+	relSource // 親の値をキーに取得元（ItemSource・ListSource）から取る
 )
 
 type nestedMode int
@@ -235,6 +243,9 @@ type relation struct {
 	variants []*relation
 	discr    *node  // 分岐: 判別値
 	tag      string // 分岐: この分岐を選ぶ判別値（KeyString で正規化）
+
+	// relSource
+	src *sourceDef
 }
 
 // childObject はリレーションの子のオブジェクト型。
@@ -244,6 +255,8 @@ func (rel *relation) childObject() *objectDef {
 		return rel.obj
 	case relOneOf:
 		return nil // 分岐ごとに異なる
+	case relSource:
+		return rel.src.obj
 	}
 	return rel.child.object
 }
@@ -438,6 +451,7 @@ type rootKind int
 const (
 	rootLookup rootKind = iota + 1
 	rootList
+	rootSource // RootValue・LookupFrom・ListFrom
 )
 
 type rootField struct {
@@ -445,8 +459,9 @@ type rootField struct {
 	kind  rootKind
 	table *tableDef
 	key   *node  // rootLookup: 検索する列
-	arg   string // rootLookup: 引数名
+	arg   string // rootLookup・LookupFrom: 引数名
 	list  listOpts
+	src   *sourceDef // rootSource
 }
 
 // RootBindable は Query のフィールドに結び付けられるもの。
@@ -543,6 +558,7 @@ func (r *Registry) validate() error {
 
 	connTypes := map[string]bool{}
 	usedSource := map[*objectDef]bool{}
+	perms := map[string]bool{}
 	tableObject := func(t *tableDef) string {
 		if t.object == nil {
 			add("gqllite: table %s is not bound to any GraphQL type (use Bind)", t.name)
@@ -567,6 +583,10 @@ func (r *Registry) validate() error {
 		rf := r.root[f.Name]
 		if rf == nil {
 			add("gqllite: Query.%s has no binding", f.Name)
+			continue
+		}
+		if rf.kind == rootSource {
+			r.checkRootSource(f, rf, usedSource, connTypes, add)
 			continue
 		}
 		obj := tableObject(rf.table)
@@ -634,6 +654,15 @@ func (r *Registry) validate() error {
 			if fd.role != "" && f.Type.NonNull {
 				add("gqllite: %s: RequireRole is only allowed on nullable fields", where)
 			}
+			if fd.perm != "" {
+				if f.Type.NonNull {
+					add("gqllite: %s: RequirePermission is only allowed on nullable fields", where)
+				}
+				if r.permFn == nil {
+					add("gqllite: %s: RequirePermission(%q) needs Registry.Permissions", where, fd.perm)
+				}
+				perms[fd.perm] = true
+			}
 			if fd.value != nil {
 				visit(fd.value, nil)
 				r.checkArgs(where, f, fd.value, add)
@@ -653,6 +682,10 @@ func (r *Registry) validate() error {
 			}
 			if rel.kind == relOneOf {
 				r.checkOneOf(where, f, rel, visit, tableObject, add)
+				continue
+			}
+			if rel.kind == relSource {
+				r.checkRelSource(where, f, rel, usedSource, connTypes, add)
 				continue
 			}
 			visit(rel.childKey, nil)
@@ -706,7 +739,13 @@ func (r *Registry) validate() error {
 
 	for od, used := range usedSource {
 		if !used {
-			add("gqllite: BindSource(%q) is not reached by any Nested field", od.gqlName)
+			add("gqllite: BindSource(%q) is not reached by any Nested field or source", od.gqlName)
+		}
+	}
+	r.perms = sortedKeys(perms)
+	for _, d := range r.sources {
+		if d.obj == nil {
+			add("gqllite: %s is not used by any field", d)
 		}
 	}
 
@@ -732,6 +771,12 @@ func (r *Registry) validate() error {
 		}
 		if t.object == nil {
 			add("gqllite: table %s is not bound to any GraphQL type (use Bind)", t.name)
+		}
+		if t.policy != nil {
+			visit(t.policyKey, nil)
+			if t.policyKey.owner != t.goType || t.policyKey.kind != nColumn {
+				add("gqllite: RestrictTable(%s): key %s is not a column of the table", t.name, t.policyKey)
+			}
 		}
 	}
 	return errors.Join(errs...)

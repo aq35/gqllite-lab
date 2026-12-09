@@ -121,7 +121,7 @@ func extend(path []any, seg any) []any {
 // fail はエラーを記録し、n の位置が Nullable なら (nil, true)、Non-Null なら (nil, false)（親へ伝播）を返す。
 func (a *assembler) fail(n *respNode, path []any, err error) (any, bool) {
 	if err != nil {
-		e := toPublic(err, a.mask)
+		e := toPublic(a.st.e.mapError(a.st.ctx, err), a.mask)
 		e.Path, e.Locations = path, n.locs
 		a.record(e)
 	}
@@ -159,7 +159,11 @@ func (a *assembler) lookup(n *respNode, path []any) (any, bool) {
 	if state.err != nil {
 		return a.fail(n, path, state.err)
 	}
-	row := state.byKey[sqlrepo.KeyString(n.set.key)]
+	ks := sqlrepo.KeyString(n.set.key)
+	if n.set.src != nil {
+		ks = keyOf(n.set.key)
+	}
+	row := state.byKey[ks]
 	if row == nil {
 		return nil, true
 	}
@@ -275,6 +279,9 @@ func (a *assembler) field(n *respNode, row *rowData, path []any) (any, bool) {
 			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: parent key is nil", n.parent, n.name)})
 		}
 		ks := sqlrepo.KeyString(k)
+		if err := state.keyErr[ks]; err != nil {
+			return a.fail(n, path, err) // 取得元の部分的な失敗（この親のキーだけ）
+		}
 		switch n.kind {
 		case respBelongsTo:
 			child := state.byKey[ks]
@@ -347,7 +354,7 @@ func (a *assembler) connection(n *respNode, state *setState, ks string, path []a
 					case respTypename:
 						edge.add(ec.key, ec.parent)
 					case respCursor:
-						edge.add(ec.key, encodeCursor(r.raw, order))
+						edge.add(ec.key, rowCursor(r, order))
 					case respEdgeNode:
 						obj, ok := a.object(ec.children, r, extend(p, ec.key))
 						if !ok {
@@ -374,7 +381,7 @@ func (a *assembler) connection(n *respNode, state *setState, ks string, path []a
 					if len(rows) == 0 {
 						pi.add(pc.key, nil)
 					} else {
-						pi.add(pc.key, encodeCursor(rows[len(rows)-1].raw, order))
+						pi.add(pc.key, rowCursor(rows[len(rows)-1], order))
 					}
 				}
 			}
@@ -386,6 +393,14 @@ func (a *assembler) connection(n *respNode, state *setState, ks string, path []a
 		out.add(c.key, v)
 	}
 	return out, true
+}
+
+// rowCursor は行のカーソル。取得元の行は取得元が作ったもの、SQL の行は並び順の列の値から作る。
+func rowCursor(r *rowData, order []sqlrepo.Order) string {
+	if r.cursor != "" {
+		return r.cursor
+	}
+	return encodeCursor(r.raw, order)
 }
 
 // ==== スカラーの出力変換 ====

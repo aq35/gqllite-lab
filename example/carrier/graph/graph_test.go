@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -142,13 +143,18 @@ func backends() []backend {
 
 func newEnvWith(t *testing.T, b backend, cfg gqllite.Config, fake *eta.Fake) *env {
 	t.Helper()
+	return newEnvPolicy(t, b, cfg, fake, nil)
+}
+
+func newEnvPolicy(t *testing.T, b backend, cfg gqllite.Config, fake *eta.Fake, policy *gqllite.Policy) *env {
+	t.Helper()
 	r, err := gqllite.NewRegistry(carrier.SchemaSDL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lic := fixture.Licensing()
 	wf := fixture.Weather()
-	graph.Register(r, graph.Services{ETA: fake, Licensing: lic, Weather: wf})
+	graph.Register(r, graph.Services{ETA: fake, Licensing: lic, Weather: wf, DronePolicy: policy})
 	store, log := b.store(t)
 	eng, err := gqllite.New(r, store, cfg, quietLogger())
 	if err != nil {
@@ -312,9 +318,9 @@ func TestNoNPlusOne(t *testing.T) {
 				t.Errorf("%s fetches = %d, want %d", table, got, n)
 			}
 		}
-		// 階層 1 と階層 3 で 1 回ずつ（行数によらない）
-		if n := e.rec.BatchCount("eta.EstimateBatch"); n != 2 {
-			t.Errorf("batch calls = %d, want 2", n)
+		// 階層 1 で 1 回（行数によらない）。階層 3 の carriers は階層 1 と同じキーなので、リクエスト内の再利用で呼ばない（§20.5）
+		if n := e.rec.BatchCount("eta.EstimateBatch"); n != 1 {
+			t.Errorf("batch calls = %d, want 1", n)
 		}
 		eq(t, "pilots of Alpha", names(r.At("carriers", "nodes", 2, "pilots"), "name"), []any{"Pilot A1", "Pilot A2"})
 		eq(t, "license null", r.At("carriers", "nodes", 2, "pilots", 1, "license"), nil)
@@ -1078,4 +1084,62 @@ func TestCostAnalysis(t *testing.T) {
 	if len(res.Errors) > 0 || res.Stats.Cost != 3 {
 		t.Errorf("cost = %d, errors = %v", res.Stats.Cost, res.Errors)
 	}
+}
+
+// リソース単位の認可（SQL）: 一覧・単件・リレーション・件数に同じ絞り込みが付く。DenyAll なら SQL を発行しない。
+func TestRestrictTable(t *testing.T) {
+	policy := gqllite.NewPolicy("drones.visible", func(_ context.Context, p *gqllite.Principal) (gqllite.Access, error) {
+		switch p.Subject {
+		case "admin":
+			return gqllite.AllowAll(), nil
+		case "op":
+			return gqllite.AllowKeys(int64(11), int64(31), int64(41)), nil // 41 は別テナント（テナント条件で落ちる）
+		}
+		return gqllite.DenyAll(), nil
+	})
+	const q = `{
+	  carriers(first: 50) { nodes { name drones(first: 10) { totalCount nodes { name } } } }
+	  d11: drone(id: 11) { name } d12: drone(id: 12) { name } d41: drone(id: 41) { name }
+	}`
+	forEach(t, func(t *testing.T, b backend) {
+		e := newEnvPolicy(t, b, gqllite.DevelopmentConfig(), fixture.ETA(), policy)
+		visible := func(r *gqltest.Result) (map[string][]any, map[string]any) {
+			byCarrier, totals := map[string][]any{}, map[string]any{}
+			nodes, _ := r.At("carriers", "nodes").([]any)
+			for i := range nodes {
+				name := fmt.Sprint(r.At("carriers", "nodes", i, "name"))
+				byCarrier[name] = names(r.At("carriers", "nodes", i, "drones", "nodes"), "name")
+				totals[name] = r.At("carriers", "nodes", i, "drones", "totalCount")
+			}
+			return byCarrier, totals
+		}
+
+		r := do(t, e, &gqllite.Principal{Subject: "op", TenantID: "t1"}, q)
+		noErrors(t, r)
+		got, totals := visible(r)
+		eq(t, "Alpha drones", got["Alpha"], []any{"A-1"})
+		eq(t, "Alpha total", totals["Alpha"], float64(1))
+		eq(t, "Bravo drones", got["Bravo"], []any(nil))
+		eq(t, "Bravo total", totals["Bravo"], float64(0))
+		eq(t, "Charlie drones", got["Charlie"], []any{"C-1"})
+		eq(t, "d11", r.At("d11", "name"), "A-1")
+		eq(t, "d12 (forbidden = not found)", r.At("d12"), nil)
+		eq(t, "d41 (other tenant)", r.At("d41"), nil)
+
+		e.rec.Reset()
+		r = do(t, e, &gqllite.Principal{Subject: "nobody", TenantID: "t1"}, q)
+		noErrors(t, r)
+		got, totals = visible(r)
+		eq(t, "denied Alpha", got["Alpha"], []any(nil))
+		eq(t, "denied total", totals["Alpha"], float64(0))
+		eq(t, "denied d11", r.At("d11"), nil)
+		if n := e.rec.FetchCount("", "drones"); n != 0 {
+			t.Errorf("drones fetches with DenyAll = %d, want 0", n)
+		}
+
+		r = do(t, e, &gqllite.Principal{Subject: "admin", TenantID: "t1"}, q)
+		noErrors(t, r)
+		got, _ = visible(r)
+		eq(t, "admin Alpha", got["Alpha"], []any{"A-1", "A-2", "A-3"})
+	})
 }

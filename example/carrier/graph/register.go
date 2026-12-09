@@ -64,6 +64,9 @@ type Services struct {
 	ETA       eta.Client
 	Licensing licensing.Client
 	Weather   weather.Client
+	// DronePolicy を指定すると、drones テーブルの行を Policy で絞る（リソース単位の認可の SQL 版。§20.4）。
+	// 一覧・単件・リレーション・件数のすべての SQL に `id IN (...)` が付く。
+	DronePolicy *gqllite.Policy
 }
 
 // WeatherBatch は天気サービスを Batch の形にする。天気はテナントのデータではないので scope は使わない。
@@ -79,6 +82,9 @@ func Register(r *gqllite.Registry, svc Services) {
 	etaClient := svc.ETA
 	carriers := gqllite.NewTable(r, "carriers", carrierID, carrierTenant)
 	drones := gqllite.NewTable(r, "drones", droneID, droneTenant)
+	if svc.DronePolicy != nil {
+		gqllite.RestrictTable(drones, droneID, svc.DronePolicy)
+	}
 	pilots := gqllite.NewTable(r, "pilots", pilotID, pilotTenant)
 	models := gqllite.NewUnscopedTable(r, "models", modelCode, "機種マスタは全テナント共通の参照データ（メーカー公表値のみ）")
 

@@ -69,6 +69,32 @@ func (r *Recorder) FetchCount(op, table string) int {
 	return n
 }
 
+// SourceCount は取得元 name（NewItemSource・NewListSource の名前）の呼び出し回数を返す。
+// キーが SourceMaxKeys を超えて分割された呼び出しも 1 回ずつ数える（分割を除いた回数は SourceGroups）。
+func (r *Recorder) SourceCount(name string) int { return r.FetchCount("source", name) }
+
+// SourceGroups は取得元 name の呼び出しを、階層ごとに 1 つと数えた回数（キーの分割を除いた論理的な回数）。
+func (r *Recorder) SourceGroups(name string) int {
+	levels := map[int]bool{}
+	for _, f := range r.Fetches() {
+		if f.Op == "source" && f.Table == name {
+			levels[f.Level] = true
+		}
+	}
+	return len(levels)
+}
+
+// SourceKeys は取得元 name に渡したキーの数の合計を返す。
+func (r *Recorder) SourceKeys(name string) int {
+	n := 0
+	for _, f := range r.Fetches() {
+		if f.Op == "source" && f.Table == name {
+			n += len(f.Keys)
+		}
+	}
+	return n
+}
+
 // BatchCount は name の Batch の呼び出し回数を返す。
 func (r *Recorder) BatchCount(name string) int {
 	n := 0

@@ -208,14 +208,15 @@ func (e *Engine) Hooks() Hooks { return e.hooks }
 
 // Engine はクエリを計画して実行する。
 type Engine struct {
-	reg   *Registry
-	store sqlrepo.Store
-	cfg   Config
-	log   *slog.Logger
-	cache *lru[docEntry]
-	plans *lru[*queryPlan]
-	apq   *lru[string] // APQ で登録されたクエリ（ハッシュ → 本文）
-	hooks Hooks
+	reg    *Registry
+	store  sqlrepo.Store
+	cfg    Config
+	log    *slog.Logger
+	cache  *lru[docEntry]
+	plans  *lru[*queryPlan]
+	apq    *lru[string] // APQ で登録されたクエリ（ハッシュ → 本文）
+	hooks  Hooks
+	errMap ErrorMapper
 }
 
 // New は Registry を検証して Engine を作る。登録とスキーマの不整合はここですべてまとめて報告する。
@@ -226,8 +227,8 @@ func New(reg *Registry, store sqlrepo.Store, cfg Config, logger *slog.Logger) (*
 	if err := reg.validate(); err != nil {
 		return nil, err
 	}
-	if store == nil {
-		return nil, errors.New("gqllite: store is nil")
+	if store == nil && len(reg.tables) > 0 {
+		return nil, errors.New("gqllite: store is nil (tables are registered)")
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -321,7 +322,7 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 
 	// 4. 計画（深さ・エイリアス・ページサイズ・フィールド認可をここで確定。I/O はまだしない）
 	// 計画は変数と主体（ロール）に依存するので、それらをキーにしてキャッシュする。計画は実行中に変更しない
-	pkey := planKey(req.Query, op.Name, vars, principal)
+	pkey := planKey(req.Query, op.Name, vars, principal, e.reg.granted(principal))
 	plan, cached := e.plans.get(pkey)
 	if !cached {
 		var perr *Error
@@ -392,10 +393,11 @@ type result struct {
 
 // rowData は取得した 1 行と、その行について計算した値。
 type rowData struct {
-	raw  map[string]any
-	vals map[*node]result
-	self any  // BindSource のオブジェクトの値
-	dead bool // すべての位置で null になると確定した（子は取得しない）
+	raw    map[string]any
+	vals   map[*node]result
+	self   any    // BindSource のオブジェクトの値
+	dead   bool   // すべての位置で null になると確定した（子は取得しない）
+	cursor string // 取得元の一覧の行のカーソル（SQL の行は並び順の列から作る）
 }
 
 // setState は objectSet 1 つ分の取得結果。
@@ -409,6 +411,7 @@ type setState struct {
 	total    map[string]int64
 	totalErr error
 	byRow    map[*rowData][]*rowData // Nested: 親の行 → 子（BindSource の値）
+	keyErr   map[string]error        // 取得元: 親のキーごとの失敗（部分的な失敗）
 }
 
 func (s *setState) add(raw map[string]any) *rowData {
@@ -431,6 +434,11 @@ type execState struct {
 	level      int // 実行中の階層（1 始まり。階層の切り替えは逐次なので並行に読んでよい）
 	dbg        *debugCollector
 	pruned     int
+
+	srcMu    sync.Mutex
+	memo     map[memoKey]memoEntry // リクエスト内の再利用（Batch・ItemSource。§20.5）
+	accMu    sync.Mutex
+	accesses map[*Policy]accessResult // Policy の判定（リクエストごとに 1 回）
 }
 
 func (st *execState) run() {
@@ -559,16 +567,25 @@ func (g *fetchGroup) addCols(cols ...string) {
 
 func (st *execState) fetchLevel(level []*objectSet) {
 	var groups []*fetchGroup
+	var srcSets []*objectSet
 	index := map[string]*fetchGroup{}
 	for _, s := range level {
-		state := &setState{byKey: map[string]*rowData{}, byParent: map[string][]*rowData{}, hasNext: map[string]bool{}, total: map[string]int64{}}
+		state := &setState{byKey: map[string]*rowData{}, byParent: map[string][]*rowData{}, hasNext: map[string]bool{}, total: map[string]int64{}, keyErr: map[string]error{}}
 		st.states[s] = state
+		if s.origin == originSource && s.src.kind == sourceValue {
+			srcSets = append(srcSets, s) // RootValue は匿名でも呼ぶ（fn が主体を見て決める）
+			continue
+		}
 		if st.scopeErr != nil {
 			state.err = st.scopeErr
 			continue
 		}
 		if s.origin == originNested {
 			st.nested(s, state)
+			continue
+		}
+		if s.origin == originSource {
+			srcSets = append(srcSets, s)
 			continue
 		}
 		var kind fetchKind
@@ -637,11 +654,16 @@ func (st *execState) fetchLevel(level []*objectSet) {
 		g := g
 		fns = append(fns, func() { st.fetchGroup(g) })
 	}
+	srcGroups, srcFns := st.prepareSources(srcSets)
+	fns = append(fns, srcFns...)
 	if len(fns) > 0 {
 		st.parallel(fns)
 	}
 	for _, g := range groups {
 		st.distribute(g)
+	}
+	for _, g := range srcGroups {
+		st.distributeSource(g)
 	}
 }
 
@@ -766,11 +788,22 @@ func (st *execState) hookFetch(ev FetchEvent) {
 
 func (st *execState) fetchGroup(g *fetchGroup) {
 	repo, store := g.table.repo, st.e.store
+	// リソース単位の認可（RestrictTable）: 一覧・単件・リレーション・件数のすべてに同じ条件を付ける
+	acl, deny, err := st.tableCond(g.table)
+	if err != nil {
+		g.err = err
+		return
+	}
+	if deny {
+		g.counts = map[string]int64{} // SQL を発行しない（一覧は空、単件は null、件数は 0）
+		return
+	}
 	spec, err := repo.Spec(st.scope, g.cols)
 	if err != nil {
 		g.err = err
 		return
 	}
+	spec.Where(acl...)
 	switch g.kind {
 	case fetchByKey:
 		spec.WhereIn(g.col, g.keys)
@@ -792,7 +825,7 @@ func (st *execState) fetchGroup(g *fetchGroup) {
 		g.cntErr = err
 		return
 	}
-	cs.Where(g.page.where...)
+	cs.Where(acl...).Where(g.page.where...)
 	switch g.kind {
 	case fetchPage:
 		cs.WhereIn(g.col, g.keys)
@@ -993,9 +1026,25 @@ func (st *execState) runBatches(level []*objectSet, d int) {
 		if size <= 0 {
 			size = st.e.cfg.BatchMaxKeys
 		}
-		for start := 0; start < len(g.keys); start += size {
-			end := min(start+size, len(g.keys))
-			g, chunk := g, g.keys[start:end]
+		// 同じリクエストで取得済みのキーは再利用する（別の階層・別の段でも。§20.5）
+		var keys []any
+		for _, k := range g.keys {
+			if m, ok := st.memoGet(g.def.id, keyOf(k)); ok {
+				switch {
+				case m.callErr:
+					g.callErr[k] = m.err
+				case m.err != nil:
+					g.errs[k] = m.err
+				case m.ok:
+					g.vals[k] = m.v
+				}
+				continue
+			}
+			keys = append(keys, k)
+		}
+		for start := 0; start < len(keys); start += size {
+			end := min(start+size, len(keys))
+			g, chunk := g, keys[start:end]
 			fns = append(fns, func() { st.callBatch(g, chunk) })
 		}
 	}
@@ -1060,12 +1109,23 @@ func (st *execState) callBatch(g *batchGroup, keys []any) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	st.srcMu.Lock()
+	defer st.srcMu.Unlock()
 	if err != nil {
 		for _, k := range keys {
 			g.callErr[k] = err
+			if !isCtxErr(err) {
+				st.memoPutLocked(g.def.id, keyOf(k), memoEntry{err: err, callErr: true})
+			}
 		}
 		return
 	}
+	defer func() {
+		for _, k := range keys {
+			v, ok := g.vals[k]
+			st.memoPutLocked(g.def.id, keyOf(k), memoEntry{v: v, ok: ok, err: g.errs[k]})
+		}
+	}()
 	unexpected := 0
 	for k, v := range vals {
 		if !requested[k] {
@@ -1145,13 +1205,14 @@ func (c *lru[V]) put(k string, v V) {
 }
 
 // planKey は計画のキャッシュのキー。計画が依存するもの（クエリ・operation・変数・主体の有無とロール）をすべて含める。
-func planKey(query, op string, vars map[string]any, p *Principal) string {
+// リソース単位の認可（Policy）は実行時に判定するので、キーに含めなくても別の利用者の結果は混ざらない。
+func planKey(query, op string, vars map[string]any, p *Principal, perms []string) string {
 	vb, _ := json.Marshal(vars) // マップのキーは整列される
 	auth := "anon"
 	if p != nil {
 		roles := append([]string(nil), p.Roles...)
 		sort.Strings(roles)
-		auth = fmt.Sprintf("sub=%t|roles=%s", p.Subject != "", strings.Join(roles, ","))
+		auth = fmt.Sprintf("sub=%t|roles=%s|perms=%s", p.Subject != "", strings.Join(roles, ","), strings.Join(perms, ","))
 	}
 	return strings.Join([]string{query, op, string(vb), auth}, "\x00")
 }

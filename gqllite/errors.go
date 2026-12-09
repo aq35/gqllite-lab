@@ -112,6 +112,42 @@ func toPublic(err error, mask bool) *Error {
 	return NewError(CodeInternal, "%s", err.Error())
 }
 
+// ErrorMapper はアプリのエラー（取得元・Batch・Policy が返したもの）を公開エラーに変換する。
+// nil を返すと既定の扱い（内部エラーとしてマスク）になる。公開してよいもの（コード・パラメータ・request_id）だけを
+// Extensions に入れること。原因（Cause）や内部の詳細を入れてはいけない。
+// gqllite の公開エラー（*Error）・期限切れ・キャンセルには呼ばない。
+type ErrorMapper func(ctx context.Context, err error) *Error
+
+// SetErrorMapper はエラーの変換を設定する。リクエストを処理し始める前に呼ぶこと。
+func (e *Engine) SetErrorMapper(m ErrorMapper) { e.errMap = m }
+
+// mapError は ErrorMapper を適用する。変換しなければ err をそのまま返す。
+func (e *Engine) mapError(ctx context.Context, err error) (out error) {
+	if e.errMap == nil || err == nil {
+		return err
+	}
+	var ge *Error
+	if errors.As(err, &ge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, scope.ErrNoScope) {
+		return err
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			e.log.Error("gqllite: error mapper panicked", "panic", fmt.Sprint(p))
+			out = err
+		}
+	}()
+	if m := e.errMap(ctx, err); m != nil {
+		if m.Extensions == nil {
+			m.Extensions = map[string]any{}
+		}
+		if _, ok := m.Extensions["code"]; !ok {
+			m.Extensions["code"] = CodeInternal
+		}
+		return m
+	}
+	return err
+}
+
 func fromGQLErrors(list gqlerror.List, code string) []*Error {
 	out := make([]*Error, 0, len(list))
 	for _, e := range list {

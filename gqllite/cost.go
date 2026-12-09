@@ -7,6 +7,7 @@ package gqllite
 //   - Query の一覧・HasMany の Connection: 親の推定行数 × first
 //   - HasMany のリスト・NestedList: 親の推定行数 × CostListEstimate
 //   - BelongsTo・OneOf の分岐・Nested: 親の推定行数（親 1 行につき高々 1 行）
+//   - 取得元: RootValue・LookupFrom・BelongsToFrom は親の推定行数、ListFrom・HasManyFrom は親の推定行数 × first。呼び出し 1 回を +1
 //
 // コスト = Σ 集合（SQL を発行する集合は 1 回の取得 + 推定行数。件数の取得は +1）
 //        + Σ Batch（集合ごとに 1 回）+ Σ LoadEach（推定行数ぶん）
@@ -67,6 +68,12 @@ func estimateCost(plan *queryPlan, cfg Config) (int64, map[*objectSet]int64) {
 			if s.rel != nil && s.rel.mode == nestedList {
 				n = satMul(parent, listEst)
 			}
+		case originSource:
+			n = parent // RootValue・LookupFrom・BelongsToFrom: 親 1 行につき高々 1 件
+			if s.page != nil {
+				n = satMul(parent, int64(s.page.first)) // ListFrom・HasManyFrom: 親ごとに first 件
+			}
+			cost = satAdd(cost, 1) // 取得元の呼び出し（キーの分割は数えない）
 		}
 		rows[s] = n
 		if s.table != nil {

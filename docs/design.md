@@ -5,7 +5,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| ステータス | Draft v0.3。v0.1〜v0.3 の機能と Vue 製 Playground を実装済み（§18 の実装メモ） |
+| ステータス | Draft v0.4。v0.1〜v0.4 の機能と Vue 製 Playground を実装済み（§18 の実装メモ、v0.4 は §20） |
 | 対象 | Go 1.25+ / MySQL 8.0・PostgreSQL 13+ / sqlx |
 | 最終更新 | 2026-12-08 |
 
@@ -16,6 +16,7 @@
 | v0.1 | スキーマにディレクティブ（`@table` `@dbColumn` `@batchLoader` `@requires` など）を埋め込む方式。PR #1 のプロトタイプ（`internal/gqllite`）はこの方式で実装されている |
 | **v0.2** | **方式を転換**。公開スキーマにはマッピングを書かない。マッピング・依存・計算・バッチは Go コードで宣言的に登録する。業務処理は値だけを受け取る純粋関数にする。取得計画とレスポンス計画を分離する。v0.1 の ADR-2 / ADR-6 / ADR-7 と §5（ディレクティブ仕様）・§6（ジェネレータ）は廃止（§2 で明示） |
 | v0.3 | 方式は v0.2 のまま機能を追加: Union / Interface（`OneOf`）、フィルタ・並び順の引数、Go の値を取得元とするオブジェクト型（`BindSource`）、コスト分析、Persisted Query、OpenTelemetry、PostgreSQL、JWT 認証、計画のキャッシュ、要約エラー（R4）、null になる行の子の取得の省略（R5）。詳細は §18 の v0.3 の実装メモ |
+| v0.4 | issue #2: サービス由来の Query（`RootValue`・`LookupFrom`・`ListFrom`・`BelongsToFrom`・`HasManyFrom`）、リソース単位の認可（`Policy`・`RestrictTable`）、`RequirePermission`、リクエスト内の再利用（スナップショット）、`ErrorMapper`、`Principal.Data`。DB なしのサンプル `example/drone`。§20 |
 
 ---
 
@@ -601,6 +602,7 @@ PR #1 のプロトタイプ（`internal/gqllite/sqlbuilder.go`）の SQL 組み�
 |---|---|---|---|
 | フィールド認可 | このフィールドを使ってよいか | gqllite（登録時の `RequireRole`）、**計画時**に判定 | `FORBIDDEN` / `UNAUTHENTICATED` + null。そのフィールドだけが必要とする値・列は計画から外す |
 | 行スコープ認可 | どの行・リソースを取得してよいか | 自動 SQL は gqllite + sqlrepo（型で強制）。カスタム取得はサービス（契約で要求） | 該当行が見えない（結果なし）。スコープが無ければ `UNAUTHENTICATED` |
+| リソース単位の認可（v0.4） | テナントの中で、どのリソース（機体など）を見てよいか | `Policy`（アプリの Guard に委譲）。SQL は `RestrictTable`、取得元は `Restrict`（§20.4） | 存在しないのと同じ（一覧から消え、単件は null、件数に入らない） |
 | 業務判断 | 取得した情報から何を判断するか | 業務の純粋関数（`CanDispatch` など） | 判断の結果として値を返す（認可エラーではない） |
 
 `canDispatch` は**業務判断**であり、アクセス制御ではない。「出動指示を出してよいか」の権限は、Mutation を扱う別のシステムの責任である。
@@ -1161,6 +1163,7 @@ v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分
 | 循環の拒否 | §6.5 |
 | カスタム取得のバッチ化とその契約 | §8、§10.3 |
 | 認可の 3 層の分離 | §10 |
+| サービス由来の Query・リソース認可・スナップショット（issue #2） | §20 |
 | 取得計画とレスポンス計画の分離、多段解決 | §7 |
 | Carrier の例と 4 つの変更シナリオ | §12、§13 |
 | 保証の分類、拒否する条件、最小実装の範囲、テスト方針 | §14、§15、§18、§17 |
@@ -1181,3 +1184,176 @@ v0.1 は `gqllite/`・`example/carrier/` に実装した。設計からの差分
 | R10 | 計画のキャッシュ | **v0.3 で対応**: キーを「クエリ・operation・変数・認証の有無とロール」にしてキャッシュする。計画は実行中に変更しない（実行の状態は ExecState だけに持つ）ことをテストで確かめている |
 | R11 | 業務関数の純粋性はフレームワークでは検査できない | 規約とレビューで担保する。panic だけは recover する |
 | R12 | `estimatedArrival` のように、外部サービスが遅いとリクエスト全体が遅くなる | Batch ごとのタイムアウト（§8.5）で上限を決め、超えたら null + `TIMEOUT` で部分成功を返す |
+
+---
+
+## 20. サービス由来の Query・リソース認可・リクエスト内のスナップショット（v0.4、issue #2）
+
+DB のテーブルを持たない読み取り（機体の状態・外部サービス・別モジュール）を、SQL の経路と同じ保証（N+1 にならない・一貫した認可・null 伝播・コスト制限）で公開する。ドローン固有の知識は `example/drone` に置き、本体には汎用の部品だけを足す。
+
+### 20.1 v0.3 からの差分
+
+| 領域 | v0.3 まで | v0.4 |
+|---|---|---|
+| Query 直下 | テーブルの `Lookup`・`List` だけ | `RootValue`（主体から作る値）・`LookupFrom`（ID で単件）・`ListFrom`（ページング付き一覧）を追加 |
+| リレーション | テーブル（`BelongsTo`・`HasMany`）か、親の値の `Nested` | `BelongsToFrom(Opt)`・`HasManyFrom`（親のキーをまとめて取得元を呼ぶ。親ごとのページ・件数） |
+| `BindSource` の型 | `Nested` からしか到達できない | 取得元の結果としても書ける（フィールドの書き方は同じ: `Prop`・`DeriveN`・`Batch`・`Nested`） |
+| リソース単位の認可 | テナント（scope）だけ | `Policy`・`Access`。テーブルは `RestrictTable`、取得元は `Restrict` |
+| フィールド認可 | `RequireRole` | `RequirePermission` と `Registry.Permissions`（アプリの権限体系に接続） |
+| 同じキーの再取得 | 階層 × 段の中でだけまとめる | リクエストの中では、階層・段をまたいで `Batch`・`ItemSource` の結果を再利用する |
+| エラー | `*Error` は公開、それ以外はマスク | `Engine.SetErrorMapper` でアプリのエラーを公開エラーに変換（コード・パラメータ・request_id） |
+| 主体 | `Subject`・`TenantID`・`Roles` | `Principal.Data`（アプリの主体）。`jwtauth.Config.Claims` で作る |
+| Store | 必須 | テーブルを登録しなければ nil でよい（DB なしの構成） |
+
+### 20.2 最小 API
+
+```go
+// 取得元
+items := gqllite.NewItemSource(r, "fleet.GetDrones", func(ctx context.Context, req gqllite.ItemRequest[DroneID]) (gqllite.BatchResult[DroneID, Drone], error) {...},
+    gqllite.SourceMaxKeys(50)).Restrict(func(d Drone) any { return d.ID }, policy)
+list := gqllite.NewListSource(r, "fleet.ListDrones", func(ctx context.Context, req gqllite.PageRequest[gqllite.NoKey]) (map[gqllite.NoKey]gqllite.Page[Drone], error) {...},
+    cursorOf, gqllite.SourcePageSize(20, 100)).Restrict(func(d Drone) any { return d.ID }, policy)
+flights := gqllite.NewListSource(r, "fleet.FlightsByDrone", func(ctx context.Context, req gqllite.PageRequest[DroneID]) (map[DroneID]gqllite.Page[Flight], error) {...}, flightCursor)
+
+// 接続
+q.Field("viewer", gqllite.RootValue(func(ctx context.Context, p *gqllite.Principal) (Viewer, error) {...}))
+q.Field("drone", gqllite.LookupFrom(items, "id"))
+q.Field("drones", gqllite.ListFrom(list))
+d.Field("flights", gqllite.HasManyFrom(droneID, flights))
+f.Field("drone", gqllite.BelongsToFrom(flightDroneID, items))
+
+// 認可
+policy := gqllite.NewPolicy("drone.visible", func(ctx context.Context, p *gqllite.Principal) (gqllite.Access, error) {...}) // AllowAll / AllowKeys / DenyAll
+gqllite.RestrictTable(drones, droneID, policy)                                  // SQL: 全取得に `id IN (...)`
+r.Permissions(func(p *gqllite.Principal, perm string) bool {...})
+d.Field("maintenanceNote", note, gqllite.RequirePermission("drone.maintenance:read"))
+
+// エラー
+eng.SetErrorMapper(func(ctx context.Context, err error) *gqllite.Error {...})
+```
+
+起動時に拒否するもの（すべてまとめて報告）: 取得元の型 `T` に `BindSource` が無い／どのフィールドにも使われていない取得元／`LookupFrom`・`BelongsToFrom` が Non-Null か型が違う／`HasManyFrom`・`ListFrom` が Connection でない、または `first`・`after` 以外の引数がある／`ListFrom` のキーが `NoKey` でない／親のキーの型を取得元のキーに変換できない／カーソル関数が無い／`RequirePermission` を Non-Null に付けた・`Permissions` が無い／`RestrictTable` の列がそのテーブルの列でない。
+
+### 20.3 取得元の契約（並び順・カーソル・まとめ方）
+
+- **まとめ方**: 同じ階層の、同じ取得元・同じページ条件（`first`・`after`）の要求は 1 回の呼び出しにまとまる（親のキーは重複を除いて集める）。キーが `SourceMaxKeys`（既定は `Config.BatchMaxKeys`）を超えたら分割して並列に呼ぶ。エイリアスでも、条件が同じなら同じ集合になる。引数・ページ条件が違えば結果を共有しない。認可の判定はリクエスト（主体）ごとなので、別の主体の要求と混ざることはない
+- **ページング**: `PageRequest.First`・`After` はすべての親に同じものを適用する。取得元は親ごとに最大 `First` 件と `HasNext` を返す。gqllite は `First` を超えた分を捨てて `hasNextPage` にするが、**全件を取ってから切り出すことはしない**（`First` を必ず渡す）
+- **並び順**: 取得元は「安定した並び順 ＋ 一意なタイブレーカー」で並べ、`After` の位置より後ろだけを返すこと（例: 機体は名前、同名は ID。飛行記録は開始時刻の降順、同時刻は ID の降順）。カーソルの文字列は取得元が `cursor(T)` で作る。gqllite は取得元の名前の署名を付けて包み、別の一覧のカーソルを渡されたら `BAD_USER_INPUT` にする
+- **件数**: `totalCount` を選んだときだけ `WantTotal` が true になる。件数は一覧と同じ絞り込み（認可を含む）を適用した値
+- **結果**: 単件は `BatchResult`（`Values` と、キーごとの失敗の `Errors`）。見つからない・見てはいけないキーは**どちらにも入れない**（null）。一覧は親ごとの `Page`。`Page.Err` はその親だけの失敗。要求していないキーの結果は捨てて警告する
+- **書き込みをしない**: Query の取得元は副作用を持たない（サンプルでは送信したコマンドの数が 0 のままであることをテストする）
+
+### 20.4 リソース単位の認可
+
+```
+主体 ──Policy（アプリの Guard に委譲）──▶ Access（AllowAll / AllowKeys(ids) / DenyAll）
+                                              │ リクエストごとに 1 回だけ計算し、すべての取得で共有
+      ┌──────────────────┬──────────────────┼────────────────────┐
+   一覧（List・ListFrom）  単件（Lookup・LookupFrom）  リレーション           件数（totalCount）
+```
+
+| 経路 | 適用する場所 | DenyAll | 取得元が守らなかったら |
+|---|---|---|---|
+| SQL（`RestrictTable`） | gqllite が全 SQL（一覧・単件・リレーション・`COUNT`）に `key IN (...)` を付ける。テナント条件とは独立 | SQL を発行しない（空・null・0） | — （gqllite が付ける） |
+| 取得元（`Restrict`） | 取得元が `req.Access` を**ページングと件数の前に**適用する。`gqllite.AccessKeys[K](acc)` で ID の集合にできる | 取得元を呼ばない | 単件: その値を捨てて警告（null。整合は崩れない）。一覧: その親の一覧全体をエラーにする（後から除くとページと件数が合わなくなるため） |
+
+- **見てはいけないものは、存在しないものと同じ**: 単件は null でエラーを付けない（`FORBIDDEN` にすると存在が漏れる）。一覧からは消え、件数にも入らない
+- **匿名・アプリの主体が無い主体**: Policy は呼ばずに DenyAll。テナントの無い主体は、テーブルと取得元の両方で `UNAUTHENTICATED`（`RootValue` は匿名でも呼ぶ）
+- **計画のキャッシュ**: Policy は実行時に判定し、計画には入れない。同じロールの別の利用者が計画を共有しても結果は混ざらない（テストあり）
+- **Guard との関係**: Policy は判定を書く場所ではなく、アプリの既存の Guard（「Admin はすべて、Operator は担当機体だけ」）を呼ぶ接着点。判定に使うのは主体（`Principal.Data` を含む）だけで、クライアントの入力は使わない
+- **制限付きのテーブル・取得元を指すフィールドは Nullable にする**: Non-Null の `BelongsTo` が見えない行を指すと内部エラーになる（取得元の `BelongsToFrom`・`LookupFrom` は起動時に Nullable を強制する）
+- **`Batch` には Policy を自動では適用しない**: `Batch` のキーは親の行（認可済み）から来るので、通常はそのままでよい。キーを別の経路から得る `Batch` は、サービスの中で認可すること（§10.3 の契約）
+
+### 20.5 フィールドの権限（`RequirePermission`）と `RequireRole`
+
+- `RequireRole(role)` は `Principal.Roles` だけで決まる簡易版。`RequirePermission(perm)` は `Registry.Permissions` の関数（アプリの権限表）で決める。どちらも**計画時**に判定し、拒否したフィールドは取得しない（`FORBIDDEN` + null）
+- 権限の結果は計画を変えるので、計画のキャッシュのキーに「主体が持つ権限（登録された権限名のうち許可されたもの）」を入れる。権限の関数は主体と権限名だけから決まること（呼ぶたびに同じ結果）。リソースごとの判断は Policy に書く
+
+### 20.6 リクエスト内の再利用（スナップショットの共有）
+
+| 項目 | 内容 |
+|---|---|
+| 範囲 | 1 回の `Execute` の中だけ。リクエストをまたいでは**共有しない**（キャッシュではない） |
+| 寿命 | 実行の状態（ExecState）と同じ。レスポンスを返したら捨てる |
+| キー | （`Batch` または `ItemSource` の定義, キーの文字列）。テナントと主体はリクエストで固定 |
+| 対象 | `Batch` の値・結果なし・キーごとの失敗・呼び出しの失敗、`ItemSource` の値・見つからない・キーごとの失敗。期限切れとキャンセルは覚えない |
+| 対象外 | 一覧（`ListSource`・SQL）。ページ条件ごとに別物なので |
+
+保証: 同じキーは 1 回だけ取得されるので、レスポンスのどこに現れても同じ版になる（取得の途中でバックエンドが新しい版を作っても混ざらない。次のリクエストは新しい版を返す）。
+保証しないこと: **別のキー**の版がそろうこと（別の呼び出しで取ったキーは、別の時点の版になりうる）。そろえたい値は 1 つの `Batch`・取得元の 1 回の呼び出しで取ること。
+
+サンプルの値の意味: `version`・`capturedAt` はバックエンドがその版を作った順番と時刻、`observedAt` は機体が値を観測した時刻、`stale` は「取得した時刻（`FetchedAt`。スナップショットと一緒に 1 回だけ決める）から見て `observedAt` が古いか」。新しい版でも機体の報告が途絶えていれば stale になる。
+
+### 20.7 キャンセルの契約
+
+- 取得元・`Batch`・Policy に渡す ctx は、リクエストの ctx に `Config.QueryTimeout` と、取得元ごとの `SourceTimeout`（`Batch` は `Timeout`）を重ねたもの
+- 取得元は ctx のキャンセルを守り、速やかに戻ること。gqllite は期限後に返った結果を使わない（`TIMEOUT`）が、ctx を無視する実装の goroutine を止めることはできない
+- キャンセルと期限切れは再利用の対象にしない。部分的な失敗と同じく、そのフィールドだけが null になる（Non-Null なら親へ伝播）
+
+### 20.8 エラーの変換
+
+`SetErrorMapper(func(ctx, err) *Error)` は、取得元・`Batch`・Policy・計算が返したエラーを、マスクの前に変換する。`nil` を返せば既定どおり（内部エラーとしてマスク）。`*Error`・期限切れ・キャンセル・スコープ無しには呼ばない。panic は recover して既定の扱いに戻す。
+変換で出してよいのは、公開してよいコード・メッセージ・パラメータ・request_id だけ。原因（Cause）を入れてはいけない。サンプルは `apperr.Kind` をコードに（`INVALID_INPUT` は `BAD_USER_INPUT`）、`Params` を `extensions.params` に、ctx のリクエスト ID を `extensions.requestId` にし、`INTERNAL` は `internal error` と request_id だけにする。
+
+### 20.9 認証のアダプター（Cognito）
+
+`jwtauth.Config.Claims` で、検証済みのクレームから `Principal` を仕上げる。サンプルの `example/drone/cognito` は ID トークンだけを受け付け（`token_use = id`、RS256、iss = ユーザープール、aud = アプリクライアント）、`custom:tenant_id`・`custom:role`・`custom:assigned_drone_id` から `authz.Principal` を作って `Principal.Data` に入れる。計画に影響する情報（ロール）は `Principal.Roles` にも入れる（`Data` は計画のキャッシュのキーに入らない）。
+
+### 20.10 サイズとコストの上限
+
+- `first` の既定と上限は `SourcePageSize(default, max)` と `Config.MaxPageSize` の小さいほう。超えたら `BAD_USER_INPUT`
+- コストの推定行数: `RootValue`・`LookupFrom`・`BelongsToFrom` は親の推定行数、`ListFrom`・`HasManyFrom` は親の推定行数 × `first`。呼び出し 1 回ごとに +1（キーの分割は数えない）。`Config.MaxCost` を超えたら I/O の前に `QUERY_TOO_COSTLY`
+
+### 20.11 計算値での絞り込み・並べ替えはしない
+
+取得元の一覧は `first`・`after` 以外の引数を受け付けない（起動時に拒否）。計算値（stale・バッテリーの段階など）で絞り込むと、全件を取ってから絞ることになり、ページ・件数・コストの保証が崩れる。計算値で絞り込みたい場合は、計算値を書き込んだ**読み取りモデル**（索引付きのテーブル・検索サービス）を用意し、そこを取得元にする。取得元の中で引数なしに絞る（担当機体だけなど）のは構わない。
+
+### 20.12 責任の分担とテスト補助
+
+| gqllite が保証する | アプリ（取得元・Policy）が守る |
+|---|---|
+| 同じ階層・同じ条件の要求を 1 回にまとめる、キーの分割、並列実行 | 一括で取得する（キーごとに I/O しない） |
+| Policy をリクエストごとに 1 回だけ判定し、全取得に同じ Access を渡す | Access をページングと件数の前に適用する |
+| SQL には Access の条件を必ず付ける。取得元の結果を検査する（単件は捨てる、一覧はエラー） | 安定した並び順とタイブレーカー、`After` の解釈 |
+| `first` を渡し、超えた分を捨てる。`totalCount` を選んだときだけ数えさせる | テナント（`req.Scope`）で絞る |
+| 期限・キャンセルを ctx で伝え、期限後の結果を捨てる | ctx を守る |
+| リクエスト内の再利用、null 伝播、エラーのマスク | 公開してよいエラーだけを ErrorMapper で出す |
+
+テスト補助: `gqltest.Recorder` の `SourceCount`（呼び出しの回数。分割を含む）・`SourceGroups`（階層ごとの論理的な回数）・`SourceKeys`、`Policy.Evaluate`（Policy 単体のテスト）、`CheckIsolation`（計算フィールドだけを選んでも同じ結果か）。
+
+### 20.13 受け入れ条件との対応
+
+| 条件 | テスト |
+|---|---|
+| viewer・単件・関連 Connection・スナップショットを DB なしで動かす | `example/drone/graph`（`go run ./cmd/droneserver`） |
+| 通常のフィールドはスキーマと登録 1 行で足せる | `graph/register.go` の `Prop` の行 |
+| 1 → 20 → 100 機での I/O の回数（分割を別に数える） | `TestIOCountsDoNotGrowWithDrones`（下表） |
+| 同じ ID のエイリアス・違うページ・親ごとのページ・空の結果・部分的な失敗 | `TestAliasesAndPages`・`TestPartialFailureAndErrorMapping` |
+| 認可の表（Admin・Operator・担当あり／なし・別テナント・知らないロール・アプリの主体なし・匿名）、件数の一致 | `TestAuthorizationMatrix`（取得元）、`example/carrier` の `TestRestrictTable`（SQL。Memory・MySQL・PostgreSQL） |
+| 同じロールの別の利用者で計画を共有しても混ざらない | `TestPlanCacheDoesNotMixUsers`、`gqllite` の `TestPermissionsAndPlanCache` |
+| 取得の途中の更新で版が混ざらない／次のリクエストは新しい版 | `TestSnapshotConsistentWithinRequest` |
+| 計算フィールドだけ・すべてを選んでも同じ結果 | `TestIsolation` |
+| Query はコマンドを送らない | `TestQuerySendsNoCommands` |
+| キャンセル・上限・totalCount を選んだときだけ数える | `TestCancellation`・`TestLimits`・`TestTotalCountOnlyWhenSelected` |
+| エラーの変換（コード・パラメータ・request_id、原因を出さない） | `TestPartialFailureAndErrorMapping` |
+| Cognito の ID トークン | `example/drone/cognito` |
+| 既存の SQL の経路 | 既存のテスト一式（`go test -race`、MySQL・PostgreSQL） |
+
+I/O の回数（`drones(first: 100) { nodes { telemetry flights(first: 2) { nodes { drone { batteryLevel } } } } }`、`SourceMaxKeys(50)`）:
+
+| 機体 | ListDrones | Snapshots（Batch） | FlightsByDrone | GetDrones | 論理的な回数 |
+|---|---|---|---|---|---|
+| 1 | 1 | 1 | 1 | 1 | 4 |
+| 20 | 1 | 1 | 1 | 1 | 4 |
+| 100 | 1 | 1 | 2（分割） | 2（分割） | 4 |
+
+`Flight.drone` の下のスナップショット（階層 4）は、階層 2 で取ったものを再利用するので呼ばない。
+
+### 20.14 残る論点
+
+| # | 論点 | 判断 |
+|---|---|---|
+| S1 | `ListSource` の結果を `ItemSource` の再利用に入れない（一覧で取った機体を、`Flight.drone` でもう一度取る） | 一覧と単件が同じ値を返す保証が無いので入れない。必要なら一覧の取得元で単件の取得元を指定する拡張を検討する |
+| S2 | `SourceGroups` は階層ごとに数える近似 | 同じ階層で同じ取得元を別のページ条件で呼ぶと 1 と数える。厳密には `SourceCount` と FetchEvent の `Keys` を見る |
+| S3 | Policy の判定はリクエストの間に変わらない前提 | 担当の変更はリクエストの境目でだけ反映される |
+| S4 | Mutation・Subscription・Federation、機体の制御、キャッシュ | 対象外（issue #2 の範囲外） |

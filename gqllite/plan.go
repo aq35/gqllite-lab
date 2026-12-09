@@ -30,6 +30,7 @@ const (
 	originList
 	originRelation
 	originNested // 親の行の値（Go の値）から作る。SQL は発行しない
+	originSource // 取得元（RootValue・ItemSource・ListSource）から取る。SQL は発行しない
 )
 
 type objectSet struct {
@@ -41,8 +42,9 @@ type objectSet struct {
 	parent *objectSet
 	rel    *relation
 	root   *rootField
-	key    any // originLookup: 型変換済みのキー
+	key    any // originLookup・LookupFrom: 型変換済みのキー
 	page   *pageArgs
+	src    *sourceDef // originSource
 
 	needCount bool
 	cols      []string
@@ -190,6 +192,7 @@ type planner struct {
 	cfg       Config
 	vars      map[string]any
 	principal *Principal
+	perms     map[string]bool // 主体が持つ権限（RequirePermission）
 	aliases   int
 	depth     int
 	sets      []*objectSet
@@ -207,7 +210,10 @@ func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[
 	if op.Operation != ast.Query {
 		return nil, NewError(CodeOperationUnsupported, "only query operations are supported (got %s)", op.Operation)
 	}
-	p := &planner{reg: reg, cfg: cfg, vars: vars, principal: principal, setIndex: map[setKey]*objectSet{}, clones: map[cloneKey]*node{}}
+	p := &planner{reg: reg, cfg: cfg, vars: vars, principal: principal, perms: map[string]bool{}, setIndex: map[setKey]*objectSet{}, clones: map[cloneKey]*node{}}
+	for _, perm := range reg.granted(principal) {
+		p.perms[perm] = true
+	}
 	root, err := p.query([]ast.SelectionSet{op.SelectionSet})
 	if err != nil {
 		return nil, err
@@ -418,6 +424,12 @@ func (p *planner) query(sels []ast.SelectionSet) ([]*respNode, *Error) {
 		}
 		rf := p.reg.root[f0.Name]
 		args := f0.ArgumentMap(p.vars)
+		if rf.kind == rootSource {
+			if err := p.rootSource(n, g, rf, args); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		switch rf.kind {
 		case rootLookup:
 			key, err := lookupKey(rf.key.out, args[rf.arg])
@@ -475,7 +487,7 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 			return nil, err
 		}
 		fd := obj.fields[f0.Name]
-		if fd.role != "" && !p.principal.HasRole(fd.role) {
+		if (fd.role != "" && !p.principal.HasRole(fd.role)) || (fd.perm != "" && !p.perms[fd.perm]) {
 			// フィールド認可：拒否したフィールドの値は計画に入れない（そのフィールドだけが必要とする列は取得しない）
 			n.kind = respDenied
 			if p.principal == nil || p.principal.Subject == "" {
@@ -504,6 +516,10 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		set.require(rel.parentKey)
 		childObj := rel.childObject()
 		switch {
+		case rel.kind == relSource:
+			if err := p.relSource(n, g, set, rel, depth); err != nil {
+				return nil, err
+			}
 		case rel.kind == relOneOf:
 			n.kind = respOneOf
 			for _, v := range rel.variants {

@@ -20,6 +20,8 @@ type FieldExplain struct {
 	Type, Field string
 	Kind        string   // column / computed / batch / loadEach / belongsTo / hasMany / nested / lookup / list
 	Role        string   // RequireRole（無ければ空）
+	Permission  string   // RequirePermission（無ければ空）
+	Policy      string   // 取得先に適用される Policy（RestrictTable・Restrict。無ければ空）
 	Columns     []string // 推移的に入力になる列（"table.column"）
 	Batches     []string // 推移的に使う Batch
 	Loaders     []string // 推移的に使う LoadEach（N+1 防止の保証範囲外）
@@ -37,6 +39,14 @@ type TableExplain struct {
 	PK       string
 	Scope    string // スコープ列（共有テーブルなら空）
 	Unscoped string // 共有テーブルにした理由
+	Policy   string // RestrictTable の Policy と列（"name(column)"）
+}
+
+func policyName(p *Policy) string {
+	if p == nil {
+		return ""
+	}
+	return p.name
 }
 
 // Explain は登録内容の一覧を返す。
@@ -84,6 +94,9 @@ func (e *Engine) Explain() *Explanation {
 
 	for _, t := range reg.tables {
 		te := TableExplain{Name: t.name, PK: t.pk.column, Unscoped: t.unscoped}
+		if t.policy != nil {
+			te.Policy = fmt.Sprintf("%s(%s)", t.policy.name, t.policyKey.column)
+		}
 		if t.scope != nil {
 			te.Scope = t.scope.column
 		}
@@ -99,8 +112,22 @@ func (e *Engine) Explain() *Explanation {
 
 	for _, name := range reg.rootSeq {
 		rf := reg.root[name]
-		fe := FieldExplain{Type: reg.schema.Query.Name, Field: name, Target: rf.table.name}
+		fe := FieldExplain{Type: reg.schema.Query.Name, Field: name}
+		if rf.table != nil {
+			fe.Target, fe.Policy = rf.table.name, policyName(rf.table.policy)
+		}
 		switch rf.kind {
+		case rootSource:
+			fe.Target = "source:" + rf.src.name
+			switch rf.src.kind {
+			case sourceValue:
+				fe.Kind = "rootValue"
+			case sourceItem:
+				fe.Kind, fe.Args = "lookupFrom", []string{rf.arg}
+			default:
+				fe.Kind = "listFrom"
+			}
+			fe.Policy = policyName(rf.src.policy)
 		case rootLookup:
 			fe.Kind = "lookup"
 			collect(&fe, rf.key)
@@ -126,7 +153,7 @@ func (e *Engine) Explain() *Explanation {
 		od := reg.objects[tn]
 		for _, fname := range od.order {
 			fd := od.fields[fname]
-			fe := FieldExplain{Type: tn, Field: fname, Role: fd.role}
+			fe := FieldExplain{Type: tn, Field: fname, Role: fd.role, Permission: fd.perm}
 			if fd.value != nil {
 				v := fd.value
 				switch v.kind {
@@ -160,11 +187,16 @@ func (e *Engine) Explain() *Explanation {
 					continue
 				case relNested:
 					fe.Kind, fe.Target = "nested", "source:"+rel.childType.String()
+				case relSource:
+					fe.Kind, fe.Target, fe.Policy = "belongsToFrom", "source:"+rel.src.name, policyName(rel.src.policy)
+					if rel.src.kind == sourceList {
+						fe.Kind = "hasManyFrom"
+					}
 				case relHasMany:
-					fe.Kind, fe.Target = "hasMany", rel.child.name
+					fe.Kind, fe.Target, fe.Policy = "hasMany", rel.child.name, policyName(rel.child.policy)
 					fe.Filters = listFilters(rel.list, rel.child)
 				default:
-					fe.Kind, fe.Target = "belongsTo", rel.child.name
+					fe.Kind, fe.Target, fe.Policy = "belongsTo", rel.child.name, policyName(rel.child.policy)
 				}
 				collect(&fe, rel.parentKey)
 			}
@@ -234,6 +266,9 @@ func (ex *Explanation) Text() string {
 		if t.Unscoped != "" {
 			scope = "UNSCOPED (" + t.Unscoped + ")"
 		}
+		if t.Policy != "" {
+			scope += " policy=" + t.Policy
+		}
 		fmt.Fprintf(&b, "%-10s -> %-8s pk=%s %s\n", t.Name, t.Type, t.PK, scope)
 	}
 	b.WriteString("\n# Fields\n")
@@ -241,6 +276,12 @@ func (ex *Explanation) Text() string {
 		fmt.Fprintf(&b, "%s.%s  [%s]", f.Type, f.Field, f.Kind)
 		if f.Role != "" {
 			fmt.Fprintf(&b, "  role=%s", f.Role)
+		}
+		if f.Permission != "" {
+			fmt.Fprintf(&b, "  permission=%s", f.Permission)
+		}
+		if f.Policy != "" {
+			fmt.Fprintf(&b, "  policy=%s", f.Policy)
 		}
 		if f.Target != "" {
 			fmt.Fprintf(&b, "  -> %s", f.Target)
