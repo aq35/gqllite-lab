@@ -6,7 +6,7 @@
 | 項目 | 内容 |
 |---|---|
 | ステータス | Draft v0.4。v0.1〜v0.4 の機能と Vue 製 Playground を実装済み（§18 の実装メモ、v0.4 は §20） |
-| 対象 | Go 1.25+ / MySQL 8.0・PostgreSQL 13+ / sqlx |
+| 対象 | Go 1.26+ / MySQL 8.0・PostgreSQL 13+ / sqlx |
 | 最終更新 | 2026-12-08 |
 
 ### 改訂履歴

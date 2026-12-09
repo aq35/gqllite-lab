@@ -1,19 +1,5 @@
 # govulncheck の既知の例外（issue #4）。ここに無い脆弱性が見つかったら CI は失敗する。
 # 形式: ID  見直し期限（YYYY-MM-DD。過ぎたら CI は失敗する）  理由
+# 例:   GO-2026-0000  2027-01-15  pkg: 要約。直せない理由と、影響が無い・小さい根拠
 #
-# 以下はすべて「go.mod を go 1.25.0 に保つ」という方針のために直せないもの。修正は Go 1.26.9 以降・otel v1.47.0
-# （go 1.26 が必要）にしかない。Go 1.25 は修正の対象外になっている。方針を変えて Go 1.26 に上げれば、すべて消える。
-# 判断はリポジトリの管理者が行う（docs/operations.md「脆弱性の確認」）。
-GO-2026-6603  2027-01-15  net/http: HTTP/2 server memory exhaustion (Trailer). go 1.25 policy; fixed in go1.26.9
-GO-2026-6605  2027-01-15  net/http: HTTP/1 client desync after CONNECT rejection. go 1.25 policy; fixed in go1.26.9
-GO-2026-6607  2027-01-15  crypto/tls: malformed ECH outer extension. go 1.25 policy; fixed in go1.26.9
-GO-2026-6608  2027-01-15  net/textproto: MIME header memory limit bypass. go 1.25 policy; fixed in go1.26.9
-GO-2026-6609  2027-01-15  net/http: unbounded Range header parsing. go 1.25 policy; fixed in go1.26.9
-GO-2026-6610  2027-01-15  net/http: HTTP/2 transport malformed framing headers. go 1.25 policy; fixed in go1.26.9
-GO-2026-6611  2027-01-15  net/http: HTTP/2 window update CPU. go 1.25 policy; fixed in go1.26.9
-GO-2026-6612  2027-01-15  net/http: HTTP/2 double flow-control refund. go 1.25 policy; fixed in go1.26.9
-GO-2026-6613  2027-01-15  net/http: HTTP/1 desync after 2xx CONNECT. go 1.25 policy; fixed in go1.26.9
-GO-2026-6617  2027-01-15  net/http: HTTP/2 HPACK encoder race crash. go 1.25 policy; fixed in go1.26.9
-GO-2026-6809  2027-01-15  crypto/x509: distrust compromised intermediates. go 1.25 policy; fixed in go1.26.10
-GO-2026-6859  2027-01-15  net/http: MaxBytesReader header race crash. go 1.25 policy; fixed in go1.26.11
-GO-2026-6974  2027-01-15  otel/sdk AttributeValueLengthLimit bypass. otel v1.47.0 requires go 1.26. otelgqllite sends only short, fixed attributes by default
+# 現在、例外は無い（Go 1.26 と otel v1.48.0 に上げて、2026-12-09 時点の 13 件はすべて解消した）。
