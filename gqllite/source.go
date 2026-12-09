@@ -502,7 +502,7 @@ func (st *execState) callSource(g *sourceGroup, keys []any) {
 		rows += len(pg.items)
 	}
 	if aerr == nil && !acc.Denied() { // DenyAll なら取得元を呼ばない（I/O にも数えない）
-		st.hookFetch(FetchEvent{Op: "source", Table: g.src.name, Scope: st.scope.ID(), Keys: keys, Rows: rows, Err: err, Elapsed: time.Since(start)})
+		st.hookFetch(FetchEvent{Op: "source", Table: g.src.name, Scope: st.scope.ID(), Keys: keys, Fields: g.parts, Rows: rows, Err: err, Elapsed: time.Since(start)})
 	}
 
 	requested := make(map[string]bool, len(keys))

@@ -109,6 +109,7 @@ type FetchEvent struct {
 	Table   string
 	Scope   string
 	Columns []string
+	Fields  []string // "source": 取得元に要求した部分（ItemRequest.Fields・PageRequest.Fields）
 	InCol   string
 	Keys    []any
 	Rows    int

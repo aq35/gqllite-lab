@@ -65,8 +65,9 @@ func visibility(acc gqllite.Access) fleet.Visibility {
 	return fleet.Visibility{All: all, IDs: ids}
 }
 
-// Register はスキーマとフリートのサービスを結び付ける。
-func Register(r *gqllite.Registry, svc *fleet.Service) {
+// Register はスキーマとフリートの読み取りのポート（インメモリの fleet.Service、DB の fleetdb.Store）を結び付ける。
+// 取得元を差し替えても、公開スキーマ・業務の判断（domain）・認可（authz）・このファイルの登録は変わらない。
+func Register(r *gqllite.Registry, svc fleet.Reader) {
 	policy := DronePolicy(authz.Guard{})
 	r.Permissions(func(p *gqllite.Principal, perm string) bool {
 		ap, ok := PrincipalOf(p)
@@ -76,19 +77,19 @@ func Register(r *gqllite.Registry, svc *fleet.Service) {
 	// ---- 取得元 ----
 	droneItems := gqllite.NewItemSource(r, "fleet.GetDrones",
 		func(ctx context.Context, req gqllite.ItemRequest[fleet.DroneID]) (gqllite.BatchResult[fleet.DroneID, fleet.Drone], error) {
-			m, err := svc.GetDrones(ctx, req.Scope.ID(), req.Keys, visibility(req.Access))
-			return gqllite.BatchResult[fleet.DroneID, fleet.Drone]{Values: m}, err
-		}, gqllite.SourceMaxKeys(50)).
+			m, fetched, err := svc.GetDrones(ctx, req.Scope.ID(), req.Keys, visibility(req.Access), req.Fields)
+			return gqllite.BatchResult[fleet.DroneID, fleet.Drone]{Values: m, Fetched: fetched}, err
+		}, gqllite.SourceMaxKeys(50), gqllite.SourceParts(fleet.DroneParts...)).
 		Restrict(func(d fleet.Drone) any { return d.ID }, policy)
 
 	droneList := gqllite.NewListSource(r, "fleet.ListDrones",
 		func(ctx context.Context, req gqllite.PageRequest[gqllite.NoKey]) (map[gqllite.NoKey]gqllite.Page[fleet.Drone], error) {
-			pg, err := svc.ListDrones(ctx, req.Scope.ID(), visibility(req.Access), req.First, req.After, req.WantTotal)
+			pg, fetched, err := svc.ListDrones(ctx, req.Scope.ID(), visibility(req.Access), req.First, req.After, req.WantTotal, req.Fields)
 			if err != nil {
 				return nil, err
 			}
-			return map[gqllite.NoKey]gqllite.Page[fleet.Drone]{{}: {Items: pg.Items, HasNext: pg.HasNext, Total: pg.Total}}, nil
-		}, fleet.DroneCursor, gqllite.SourcePageSize(20, 100)).
+			return map[gqllite.NoKey]gqllite.Page[fleet.Drone]{{}: {Items: pg.Items, HasNext: pg.HasNext, Total: pg.Total, Fetched: fetched}}, nil
+		}, fleet.DroneCursor, gqllite.SourcePageSize(20, 100), gqllite.SourceParts(fleet.DroneParts...)).
 		Restrict(func(d fleet.Drone) any { return d.ID }, policy)
 
 	flightList := gqllite.NewListSource(r, "fleet.FlightsByDrone",
@@ -154,8 +155,9 @@ func Register(r *gqllite.Registry, svc *fleet.Service) {
 	d.Field("id", droneID)
 	d.Field("name", gqllite.Prop(func(d fleet.Drone) string { return d.Name }))
 	d.Field("model", gqllite.Prop(func(d fleet.Drone) string { return d.Model }))
-	d.Field("serialNumber", gqllite.Prop(func(d fleet.Drone) string { return d.SerialNumber }), gqllite.RequirePermission(authz.PermSerialRead))
-	d.Field("maintenanceNote", gqllite.Prop(func(d fleet.Drone) string { return d.MaintenanceNote }), gqllite.RequirePermission(authz.PermMaintenanceRead))
+	// 台帳の部分（取得元の語彙）。選ばれたときだけ取得元に Fields として伝わる
+	d.Field("serialNumber", gqllite.Part(fleet.PartSerial, func(d fleet.Drone) string { return d.SerialNumber }), gqllite.RequirePermission(authz.PermSerialRead))
+	d.Field("maintenanceNote", gqllite.Part(fleet.PartMaintenance, func(d fleet.Drone) string { return d.MaintenanceNote }), gqllite.RequirePermission(authz.PermMaintenanceRead))
 	d.Field("telemetry", gqllite.NestedOpt(snap))
 	d.Field("batteryLevel", gqllite.Derive1(snap, func(m gqllite.Maybe[Reading]) *string {
 		if !m.OK {
@@ -191,7 +193,21 @@ func Register(r *gqllite.Registry, svc *fleet.Service) {
 		}
 		return domain.ReasonCodes(m.Val.Mode, m.Val.BatteryPct, domain.IsStale(m.Val.ObservedAt, m.Val.FetchedAt))
 	}))
+	// 2 つの取得元（台帳とスナップショット）の複数の値から作るフィールド
+	d.Field("statusLabel", gqllite.Derive2(gqllite.Prop(func(d fleet.Drone) string { return d.Name }), snap, func(name string, m gqllite.Maybe[Reading]) string {
+		if !m.OK {
+			return domain.StatusLabel(name, false, "", 0, false)
+		}
+		return domain.StatusLabel(name, true, m.Val.Mode, m.Val.BatteryPct, domain.IsStale(m.Val.ObservedAt, m.Val.FetchedAt))
+	}))
 	d.Field("flights", gqllite.HasManyFrom(droneID, flightList))
+
+	// 大きな詳細: スナップショットの版を指定して、選ばれたときだけ取得する（同じ版であることを保証する）
+	diag := gqllite.Batch("fleet.DiagnosticsAt", gqllite.Prop(func(r Reading) fleet.VersionKey { return fleet.VersionKey{DroneID: r.DroneID, Version: r.Version} }),
+		func(ctx context.Context, req gqllite.BatchRequest[fleet.VersionKey]) (gqllite.BatchResult[fleet.VersionKey, fleet.Diagnostics], error) {
+			m, errs, err := svc.DiagnosticsAt(ctx, req.Scope.ID(), req.Keys)
+			return gqllite.BatchResult[fleet.VersionKey, fleet.Diagnostics]{Values: m, Errors: errs}, err
+		})
 
 	t := gqllite.BindSource[Reading](r, "Telemetry")
 	t.Field("version", gqllite.Prop(func(r Reading) int64 { return r.Version }))
@@ -203,6 +219,12 @@ func Register(r *gqllite.Registry, svc *fleet.Service) {
 	t.Field("latitude", gqllite.Prop(func(r Reading) float64 { return r.Lat }))
 	t.Field("longitude", gqllite.Prop(func(r Reading) float64 { return r.Lng }))
 	t.Field("altitudeM", gqllite.Prop(func(r Reading) float64 { return r.AltitudeM }))
+	t.Field("diagnostics", gqllite.NestedOpt(diag))
+
+	dg := gqllite.BindSource[fleet.Diagnostics](r, "Diagnostics")
+	dg.Field("version", gqllite.Prop(func(d fleet.Diagnostics) int64 { return d.Version }))
+	dg.Field("motorTempsC", gqllite.Prop(func(d fleet.Diagnostics) []float64 { return d.MotorTempsC }))
+	dg.Field("errorCodes", gqllite.Prop(func(d fleet.Diagnostics) []string { return d.ErrorCodes }))
 
 	f := gqllite.BindSource[fleet.Flight](r, "Flight")
 	f.Field("id", gqllite.Prop(func(f fleet.Flight) string { return f.ID }))
@@ -211,8 +233,8 @@ func Register(r *gqllite.Registry, svc *fleet.Service) {
 	f.Field("drone", gqllite.BelongsToFrom(gqllite.Prop(func(f fleet.Flight) fleet.DroneID { return f.DroneID }), droneItems))
 }
 
-// New は Engine を作る（DB は使わないので Store は nil）。
-func New(svc *fleet.Service, cfg gqllite.Config, logger *slog.Logger) (*gqllite.Engine, error) {
+// New は Engine を作る（取得はすべて svc を通すので gqllite の Store は nil）。
+func New(svc fleet.Reader, cfg gqllite.Config, logger *slog.Logger) (*gqllite.Engine, error) {
 	r, err := gqllite.NewRegistry(drone.Schema)
 	if err != nil {
 		return nil, err

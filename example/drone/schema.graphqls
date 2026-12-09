@@ -36,6 +36,8 @@ type Drone {
   capabilities: [Capability!]
   "操作が制限されている理由（制限がなければ空のリスト）"
   reasonCodes: [String!]
+  "一覧に出す短い状態（台帳の名前とテレメトリから作る。テレメトリが無ければ名前と NO_TELEMETRY）"
+  statusLabel: String!
   "飛行記録（新しい順、同時刻は ID の降順）"
   flights(first: Int, after: String): FlightConnection!
 }
@@ -57,8 +59,19 @@ type Telemetry {
   latitude: Float!
   longitude: Float!
   altitudeM: Float!
+  "このテレメトリと同じ版の診断（大きいので選ばれたときだけ取得する）。その版の診断が取得できなければ null と VERSION_UNAVAILABLE（最新の版で置き換えない）"
+  diagnostics: Diagnostics
 }
 
+"スナップショットの版ごとの診断"
+type Diagnostics {
+  "Telemetry.version と同じ値"
+  version: Int!
+  motorTempsC: [Float!]!
+  errorCodes: [String!]!
+}
+
+"飛行記録。テレメトリの版とは独立した履歴で、同じ時点であることは保証しない（各記録の時刻は startedAt）"
 type Flight {
   id: ID!
   startedAt: DateTime!

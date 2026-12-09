@@ -26,6 +26,28 @@ func TestBatteryLevel(t *testing.T) {
 	}
 }
 
+func TestStatusLabel(t *testing.T) {
+	cases := []struct {
+		name  string
+		has   bool
+		mode  string
+		pct   int
+		stale bool
+		want  string
+	}{
+		{"Alpha", true, "FLYING", 82, false, "Alpha · FLYING · HIGH"},
+		{"Charlie", true, "FLYING", 12, true, "Charlie · FLYING · CRITICAL · STALE"},
+		{"Delta", false, "", 0, false, "Delta · NO_TELEMETRY"},
+		// テレメトリがあってバッテリーが 0 なら CRITICAL（無いことと区別する）
+		{"Echo", true, "LANDED", 0, false, "Echo · LANDED · CRITICAL"},
+	}
+	for _, c := range cases {
+		if got := StatusLabel(c.name, c.has, c.mode, c.pct, c.stale); got != c.want {
+			t.Errorf("%+v: got %q", c, got)
+		}
+	}
+}
+
 func TestCapabilitiesAndReasons(t *testing.T) {
 	cases := []struct {
 		mode    string

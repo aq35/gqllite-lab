@@ -63,6 +63,19 @@ func ReasonCodes(mode string, pct int, stale bool) []string {
 	return out
 }
 
+// StatusLabel は一覧に出す短い状態（台帳の名前とテレメトリの複数の値から作る）。
+// hasTelemetry が false なら、ほかの値は使わない（未取得の値をゼロとして扱わない）。
+func StatusLabel(name string, hasTelemetry bool, mode string, pct int, stale bool) string {
+	if !hasTelemetry {
+		return name + " · NO_TELEMETRY"
+	}
+	s := name + " · " + mode + " · " + BatteryLevel(pct)
+	if stale {
+		s += " · STALE"
+	}
+	return s
+}
+
 // ReturnHomeAvailable は「帰還」操作を UI に出してよいか（表示用の判断。実際の操作の可否はコマンド側が判断する）。
 // 飛行中で、テレメトリが新しく、バッテリーが残っていること。
 func ReturnHomeAvailable(mode string, pct int, stale bool) bool {

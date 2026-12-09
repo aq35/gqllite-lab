@@ -54,6 +54,54 @@ type Flight struct {
 	DistanceM int
 }
 
+// 機体の台帳の部分（取得元の語彙。gqllite の SourceParts・Part の名前）。
+// ID・テナント・名前・機種は常に取得する。部分取得できる実装（DB）は、要求された部分の列だけを読む。
+const (
+	PartSerial      = "serial"      // SerialNumber
+	PartMaintenance = "maintenance" // MaintenanceNote（大きなテキストになりうる）
+)
+
+// DroneParts は部分の名前の一覧。
+var DroneParts = []string{PartSerial, PartMaintenance}
+
+// VersionKey は機体とスナップショットの版の組。版を指定して詳細を取るときのキー。
+type VersionKey struct {
+	DroneID DroneID
+	Version int64
+}
+
+// Diagnostics はスナップショットの版ごとの大きな詳細（モーターの温度・エラーコード）。
+// スナップショットと同じ版のものだけが意味を持つ。
+type Diagnostics struct {
+	DroneID     DroneID
+	Version     int64
+	MotorTempsC []float64
+	ErrorCodes  []string
+}
+
+// KeepVersions はメモリの実装が詳細を残す版の数（最新を含む）。古い版の詳細は取得できない。
+const KeepVersions = 2
+
+// Reader はフリートの読み取りのポート。インメモリ（Service）と DB（fleetdb.Store）が実装する。
+//
+// 共通の約束（契約テスト gqltest.SourceContract と fleettest で確かめる）:
+//   - tenant が空なら UNAUTHENTICATED。別テナント・見てはいけない・存在しない機体は区別せず結果に入れない
+//   - 一覧は名前順（同名は ID 順）、飛行記録は新しい順（同時刻は ID の降順）。認可は件数とページングの前に適用する
+//   - カーソルは DroneCursor・FlightCursor の形式（実装をまたいで同じ）
+//   - Snapshots は 1 回の呼び出しの中で一貫した最新の版。DiagnosticsAt は指定した版だけを返し、無ければ
+//     キーごとに VERSION_UNAVAILABLE（最新の版で置き換えない）
+//   - parts は必要な部分。実装は全部を返してもよく、返した部分を fetched で知らせる（nil は全部）
+type Reader interface {
+	Now() time.Time
+	GetDrones(ctx context.Context, tenant string, ids []DroneID, vis Visibility, parts []string) (drones map[DroneID]Drone, fetched []string, err error)
+	ListDrones(ctx context.Context, tenant string, vis Visibility, first int, after string, wantTotal bool, parts []string) (page Page[Drone], fetched []string, err error)
+	Snapshots(ctx context.Context, tenant string, ids []DroneID) (map[DroneID]Snapshot, map[DroneID]error, error)
+	FlightsByDrone(ctx context.Context, tenant string, ids []DroneID, vis Visibility, first int, after string, wantTotal bool) (map[DroneID]Page[Flight], map[DroneID]error, error)
+	DiagnosticsAt(ctx context.Context, tenant string, keys []VersionKey) (map[VersionKey]Diagnostics, map[VersionKey]error, error)
+}
+
+var _ Reader = (*Service)(nil)
+
 // Visibility は見てよい機体（呼び出し側の認可の結果）。All なら絞り込まない。
 type Visibility struct {
 	All bool
@@ -75,6 +123,7 @@ type Service struct {
 	now      func() time.Time
 	drones   map[DroneID]Drone
 	snaps    map[DroneID]Snapshot
+	diags    map[VersionKey]Diagnostics
 	flights  map[DroneID][]Flight
 	calls    map[string]int
 	keys     map[string]int
@@ -90,7 +139,7 @@ type Service struct {
 
 // New は空のフリートを作る。now はスナップショットの CapturedAt に使う。
 func New(now func() time.Time) *Service {
-	return &Service{now: now, drones: map[DroneID]Drone{}, snaps: map[DroneID]Snapshot{}, flights: map[DroneID][]Flight{},
+	return &Service{now: now, drones: map[DroneID]Drone{}, snaps: map[DroneID]Snapshot{}, diags: map[VersionKey]Diagnostics{}, flights: map[DroneID][]Flight{},
 		calls: map[string]int{}, keys: map[string]int{}, failSnap: map[DroneID]error{}, failFlights: map[DroneID]error{}}
 }
 
@@ -109,11 +158,65 @@ func (s *Service) PutSnapshot(id DroneID, update func(*Snapshot)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sn := s.snaps[id]
-	sn.DroneID = id
+	version := sn.Version
 	update(&sn)
-	sn.Version++
+	sn.DroneID, sn.Version = id, version+1 // update が構造体ごと置き換えても、ID と版はここで決める
 	sn.CapturedAt = s.now()
 	s.snaps[id] = sn
+	// 版ごとの詳細を作り、古い版の詳細を捨てる（KeepVersions 個だけ残す）
+	s.diags[VersionKey{id, sn.Version}] = MakeDiagnostics(sn)
+	delete(s.diags, VersionKey{id, sn.Version - KeepVersions})
+}
+
+// MakeDiagnostics はスナップショットから詳細の値を作る（サンプルの決まった値）。
+func MakeDiagnostics(sn Snapshot) Diagnostics {
+	base := 30 + float64(100-sn.BatteryPct)/10
+	codes := []string{}
+	if sn.BatteryPct < 15 {
+		codes = append(codes, "E_BATTERY")
+	}
+	return Diagnostics{DroneID: sn.DroneID, Version: sn.Version, MotorTempsC: []float64{base, base + 0.5, base + 1, base + 1.5}, ErrorCodes: codes}
+}
+
+// DropDiagnostics は機体 id の版 version の詳細を捨てる（版が取得できない状況のテスト用）。
+func (s *Service) DropDiagnostics(id DroneID, version int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.diags, VersionKey{id, version})
+}
+
+// Dump は保持しているデータの写し（DB の実装に同じデータを入れるのに使う）。順序は決まっている。
+type Dump struct {
+	Drones      []Drone
+	Snapshots   []Snapshot
+	Diagnostics []Diagnostics
+	Flights     []Flight
+}
+
+// Dump はデータの写しを返す。
+func (s *Service) Dump() Dump {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var d Dump
+	for _, x := range s.drones {
+		d.Drones = append(d.Drones, x)
+	}
+	slices.SortFunc(d.Drones, func(a, b Drone) int { return cmp.Compare(a.ID, b.ID) })
+	for _, x := range s.snaps {
+		d.Snapshots = append(d.Snapshots, x)
+	}
+	slices.SortFunc(d.Snapshots, func(a, b Snapshot) int { return cmp.Compare(a.DroneID, b.DroneID) })
+	for _, x := range s.diags {
+		d.Diagnostics = append(d.Diagnostics, x)
+	}
+	slices.SortFunc(d.Diagnostics, func(a, b Diagnostics) int {
+		return cmp.Or(cmp.Compare(a.DroneID, b.DroneID), cmp.Compare(a.Version, b.Version))
+	})
+	for _, fs := range s.flights {
+		d.Flights = append(d.Flights, fs...)
+	}
+	slices.SortFunc(d.Flights, func(a, b Flight) int { return cmp.Compare(a.ID, b.ID) })
+	return d
 }
 
 // AddFlight は飛行記録を登録する。
@@ -183,12 +286,13 @@ func requireTenant(tenant string) error {
 }
 
 // GetDrones は機体をまとめて返す。別テナント・見てはいけない・存在しない機体は結果に入れない（区別しない）。
-func (s *Service) GetDrones(ctx context.Context, tenant string, ids []DroneID, vis Visibility) (map[DroneID]Drone, error) {
+// メモリの実装は部分取得をしない（parts を無視して全部を返し、fetched は nil）。
+func (s *Service) GetDrones(ctx context.Context, tenant string, ids []DroneID, vis Visibility, parts []string) (map[DroneID]Drone, []string, error) {
 	if err := requireTenant(tenant); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := s.enter(ctx, "GetDrones", len(ids)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -198,18 +302,18 @@ func (s *Service) GetDrones(ctx context.Context, tenant string, ids []DroneID, v
 			out[id] = d
 		}
 	}
-	return out, nil
+	return out, nil, nil
 }
 
-// droneCursor は機体の並び順（名前、ID）の位置。
-type droneCursor struct {
+// DroneCursorValue は機体の並び順（名前、ID）の位置。
+type DroneCursorValue struct {
 	Name string  `json:"n"`
 	ID   DroneID `json:"i"`
 }
 
 // DroneCursor は機体のカーソル。
 func DroneCursor(d Drone) string {
-	b, _ := json.Marshal(droneCursor{d.Name, d.ID})
+	b, _ := json.Marshal(DroneCursorValue{d.Name, d.ID})
 	return string(b)
 }
 
@@ -218,20 +322,17 @@ func compareDrone(a, b Drone) int {
 }
 
 // ListDrones は機体の一覧（名前順、同名は ID 順）。認可（vis）を件数とページングの前に適用する。
-func (s *Service) ListDrones(ctx context.Context, tenant string, vis Visibility, first int, after string, wantTotal bool) (Page[Drone], error) {
+func (s *Service) ListDrones(ctx context.Context, tenant string, vis Visibility, first int, after string, wantTotal bool, parts []string) (Page[Drone], []string, error) {
 	var pg Page[Drone]
 	if err := requireTenant(tenant); err != nil {
-		return pg, err
+		return pg, nil, err
 	}
 	if err := s.enter(ctx, "ListDrones", 1); err != nil {
-		return pg, err
+		return pg, nil, err
 	}
-	var cur *droneCursor
-	if after != "" {
-		cur = &droneCursor{}
-		if err := json.Unmarshal([]byte(after), cur); err != nil {
-			return pg, apperr.New(apperr.InvalidInput, "invalid cursor", nil, err)
-		}
+	cur, err := ParseDroneCursor(after)
+	if err != nil {
+		return pg, nil, err
 	}
 	s.mu.Lock()
 	var all []Drone
@@ -261,7 +362,63 @@ func (s *Service) ListDrones(ctx context.Context, tenant string, vis Visibility,
 		rest, pg.HasNext = rest[:first], true
 	}
 	pg.Items = rest
-	return pg, nil
+	return pg, nil, nil
+}
+
+// ParseDroneCursor は DroneCursor の文字列を読む（"" なら nil）。
+func ParseDroneCursor(after string) (*DroneCursorValue, error) {
+	if after == "" {
+		return nil, nil
+	}
+	cur := &DroneCursorValue{}
+	if err := json.Unmarshal([]byte(after), cur); err != nil {
+		return nil, apperr.New(apperr.InvalidInput, "invalid cursor", nil, err)
+	}
+	return cur, nil
+}
+
+// ParseFlightCursor は FlightCursor の文字列を読む（"" なら nil）。
+func ParseFlightCursor(after string) (*FlightCursorValue, error) {
+	if after == "" {
+		return nil, nil
+	}
+	cur := &FlightCursorValue{}
+	if err := json.Unmarshal([]byte(after), cur); err != nil {
+		return nil, apperr.New(apperr.InvalidInput, "invalid cursor", nil, err)
+	}
+	return cur, nil
+}
+
+// DiagnosticsAt は指定した版の詳細を返す。保持していない版はキーごとに VERSION_UNAVAILABLE（最新で置き換えない）。
+// 機体の認可は呼び出し側の責任（見てよい機体のスナップショットから作ったキーだけを渡す）。
+func (s *Service) DiagnosticsAt(ctx context.Context, tenant string, keys []VersionKey) (map[VersionKey]Diagnostics, map[VersionKey]error, error) {
+	if err := requireTenant(tenant); err != nil {
+		return nil, nil, err
+	}
+	if err := s.enter(ctx, "DiagnosticsAt", len(keys)); err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out, errs := map[VersionKey]Diagnostics{}, map[VersionKey]error{}
+	for _, k := range keys {
+		d, ok := s.drones[k.DroneID]
+		if !ok || d.TenantID != tenant {
+			continue
+		}
+		if dg, ok := s.diags[k]; ok {
+			out[k] = dg
+			continue
+		}
+		errs[k] = VersionUnavailable(k)
+	}
+	return out, errs, nil
+}
+
+// VersionUnavailable は指定した版の詳細が無いときのエラー（実装をまたいで同じ）。
+func VersionUnavailable(k VersionKey) error {
+	return apperr.New(apperr.VersionUnavailable, "diagnostics for this telemetry version are no longer available",
+		map[string]string{"droneId": string(k.DroneID), "version": fmt.Sprint(k.Version)}, nil)
 }
 
 // Snapshots は機体ごとの最新のスナップショットをまとめて返す（1 回の呼び出しの中では一貫した版）。
@@ -296,14 +453,15 @@ func (s *Service) Snapshots(ctx context.Context, tenant string, ids []DroneID) (
 	return out, errs, nil
 }
 
-type flightCursor struct {
+// FlightCursorValue は飛行記録の並び順（開始時刻の降順、ID の降順）の位置。
+type FlightCursorValue struct {
 	At time.Time `json:"t"`
 	ID string    `json:"i"`
 }
 
 // FlightCursor は飛行記録のカーソル。
 func FlightCursor(f Flight) string {
-	b, _ := json.Marshal(flightCursor{f.StartedAt, f.ID})
+	b, _ := json.Marshal(FlightCursorValue{f.StartedAt.UTC(), f.ID})
 	return string(b)
 }
 
@@ -320,12 +478,9 @@ func (s *Service) FlightsByDrone(ctx context.Context, tenant string, ids []Drone
 	if err := s.enter(ctx, "FlightsByDrone", len(ids)); err != nil {
 		return nil, nil, err
 	}
-	var cur *flightCursor
-	if after != "" {
-		cur = &flightCursor{}
-		if err := json.Unmarshal([]byte(after), cur); err != nil {
-			return nil, nil, apperr.New(apperr.InvalidInput, "invalid cursor", nil, err)
-		}
+	cur, err := ParseFlightCursor(after)
+	if err != nil {
+		return nil, nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
