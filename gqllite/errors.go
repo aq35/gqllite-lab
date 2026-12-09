@@ -28,6 +28,14 @@ const (
 	CodeResponseTooLarge     = "RESPONSE_TOO_LARGE"
 	CodeInternal             = "INTERNAL_SERVER_ERROR"
 
+	// HTTP の層のエラー（GraphQL の実行の前に拒否する）
+	CodeBadRequest           = "BAD_REQUEST"
+	CodeBatchingNotSupported = "BATCHING_NOT_SUPPORTED"
+	CodeRequestTooLarge      = "REQUEST_TOO_LARGE"
+	CodeMethodNotAllowed     = "METHOD_NOT_ALLOWED"
+	CodeNotAcceptable        = "NOT_ACCEPTABLE"
+	CodeUnsupportedMediaType = "UNSUPPORTED_MEDIA_TYPE"
+
 	// 内部扱いのコード（本番ではマスクして INTERNAL_SERVER_ERROR になる）
 	CodeUnexpectedNull  = "UNEXPECTED_NULL"
 	CodeUndeclaredInput = "UNDECLARED_INPUT"

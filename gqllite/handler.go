@@ -1,12 +1,16 @@
 package gqllite
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -95,6 +99,125 @@ func (h *Handler) cors(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Max-Age", "600")
 }
 
+// GraphQL over HTTP（draft）のメディアタイプ。
+const (
+	mediaGraphQLResponse = "application/graphql-response+json"
+	mediaJSON            = "application/json"
+)
+
+// negotiate は Accept から応答のメディアタイプを選ぶ。Accept が無ければ application/json として扱う。
+// どちらも受け付けないなら "" を返す（406）。同じ品質なら application/graphql-response+json を優先する。
+func negotiate(accept string) string {
+	if strings.TrimSpace(accept) == "" {
+		return mediaJSON
+	}
+	best, bestQ := "", 0.0
+	for _, part := range strings.Split(accept, ",") {
+		mt, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+		if err != nil {
+			continue
+		}
+		q := 1.0
+		if v, ok := params["q"]; ok {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				q = f
+			}
+		}
+		if q <= 0 {
+			continue
+		}
+		var cand string
+		switch mt {
+		case mediaGraphQLResponse, "application/*", "*/*":
+			cand = mediaGraphQLResponse
+		case mediaJSON:
+			cand = mediaJSON
+		default:
+			continue
+		}
+		if q > bestQ || (q == bestQ && cand == mediaGraphQLResponse) {
+			best, bestQ = cand, q
+		}
+	}
+	return best
+}
+
+// parseRequest は本文を GraphQL over HTTP のリクエストとして厳密に読む。
+// query・operationName は文字列か null、variables・extensions はオブジェクトか null。
+// 配列（バッチ）・末尾の余分な JSON は拒否する（末尾の空白は許す）。知らないキーは無視する。
+func parseRequest(body io.Reader) (Request, *Error) {
+	var req Request
+	br := bufio.NewReader(body)
+	for {
+		b, err := br.Peek(1)
+		if err != nil {
+			return req, NewError(CodeBadRequest, "invalid JSON body")
+		}
+		if b[0] == ' ' || b[0] == '\t' || b[0] == '\n' || b[0] == '\r' {
+			_, _ = br.ReadByte()
+			continue
+		}
+		if b[0] == '[' {
+			return req, NewError(CodeBatchingNotSupported, "batched requests (a JSON array) are not supported; send one operation per request")
+		}
+		break
+	}
+	dec := json.NewDecoder(br)
+	dec.UseNumber()
+	var raw map[string]json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return req, NewError(CodeRequestTooLarge, "request body exceeds the limit")
+		}
+		return req, NewError(CodeBadRequest, "invalid JSON body")
+	}
+	if raw == nil {
+		return req, NewError(CodeBadRequest, "the body must be a JSON object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return req, NewError(CodeRequestTooLarge, "request body exceeds the limit")
+		}
+		return req, NewError(CodeBadRequest, "unexpected data after the JSON object")
+	}
+	str := func(name string, dst *string) *Error {
+		v, ok := raw[name]
+		if !ok || string(v) == "null" {
+			return nil
+		}
+		if err := json.Unmarshal(v, dst); err != nil {
+			return NewError(CodeBadRequest, "%s must be a string", name)
+		}
+		return nil
+	}
+	obj := func(name string, dst *map[string]any) *Error {
+		v, ok := raw[name]
+		if !ok || string(v) == "null" {
+			return nil
+		}
+		if len(v) == 0 || v[0] != '{' {
+			return NewError(CodeBadRequest, "%s must be an object", name)
+		}
+		d := json.NewDecoder(bytes.NewReader(v))
+		d.UseNumber()
+		if err := d.Decode(dst); err != nil {
+			return NewError(CodeBadRequest, "%s must be an object", name)
+		}
+		return nil
+	}
+	for _, e := range []*Error{str("query", &req.Query), str("operationName", &req.OperationName), obj("variables", &req.Variables), obj("extensions", &req.Extensions)} {
+		if e != nil {
+			return req, e
+		}
+	}
+	if strings.TrimSpace(req.Query) == "" && !req.HasPersistedQuery() {
+		return req, NewError(CodeBadRequest, "query is required")
+	}
+	return req, nil
+}
+
 func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	h.cors(w, r)
 	switch r.Method {
@@ -103,32 +226,32 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		return
 	case http.MethodPost:
 	default:
+		// GET は受け付けない（Query でも POST だけ）
 		w.Header().Set("Allow", "POST, OPTIONS")
-		writeErrors(w, http.StatusMethodNotAllowed, NewError("METHOD_NOT_ALLOWED", "use POST"))
+		writeErrors(w, mediaJSON, http.StatusMethodNotAllowed, NewError(CodeMethodNotAllowed, "use POST"))
 		return
 	}
+
+	media := negotiate(r.Header.Get("Accept"))
+	if media == "" {
+		writeErrors(w, mediaJSON, http.StatusNotAcceptable, NewError(CodeNotAcceptable, "Accept must allow %s or %s", mediaGraphQLResponse, mediaJSON))
+		return
+	}
+	w.Header().Add("Vary", "Accept")
 
 	// Content-Type を application/json に限定して、単純リクエストによる CSRF を防ぐ
-	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
-		writeErrors(w, http.StatusUnsupportedMediaType, NewError("UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"))
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != mediaJSON {
+		writeErrors(w, media, http.StatusUnsupportedMediaType, NewError(CodeUnsupportedMediaType, "Content-Type must be application/json"))
 		return
 	}
 
-	var req Request
-	body := http.MaxBytesReader(w, r.Body, h.cfg.MaxBodyBytes)
-	dec := json.NewDecoder(body)
-	dec.UseNumber()
-	if err := dec.Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErrors(w, http.StatusRequestEntityTooLarge, NewError("REQUEST_TOO_LARGE", "request body exceeds %d bytes", h.cfg.MaxBodyBytes))
-			return
+	req, perr := parseRequest(http.MaxBytesReader(w, r.Body, h.cfg.MaxBodyBytes))
+	if perr != nil {
+		status := http.StatusBadRequest
+		if perr.Code() == CodeRequestTooLarge {
+			status = http.StatusRequestEntityTooLarge
 		}
-		writeErrors(w, http.StatusBadRequest, NewError("BAD_REQUEST", "invalid JSON body"))
-		return
-	}
-	if strings.TrimSpace(req.Query) == "" && !req.HasPersistedQuery() {
-		writeErrors(w, http.StatusBadRequest, NewError("BAD_REQUEST", "query is required"))
+		writeErrors(w, media, status, perr)
 		return
 	}
 
@@ -136,7 +259,7 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	if h.auth != nil {
 		p, err := h.auth(r)
 		if err != nil {
-			writeErrors(w, http.StatusUnauthorized, NewError(CodeUnauthenticated, "invalid credentials"))
+			writeErrors(w, media, http.StatusUnauthorized, NewError(CodeUnauthenticated, "invalid credentials"))
 			return
 		}
 		principal = p
@@ -167,14 +290,43 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		"cache_hit", resp.Stats.CacheHit,
 		"error_count", len(resp.Errors),
 		"error_codes", codes,
+		"has_data", resp.HasData,
 	)
 
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(resp)
+	// application/json では GraphQL の応答は常に 200。
+	// application/graphql-response+json では data を返さない（要求エラー）なら 4xx、data があれば（null でも）200。
+	status := http.StatusOK
+	if media == mediaGraphQLResponse && !resp.HasData {
+		status = requestErrorStatus(resp.Errors)
+	}
+	writeJSON(w, media, status, resp)
 }
 
-func writeErrors(w http.ResponseWriter, status int, errs ...*Error) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+// requestErrorStatus は data を返さない応答の HTTP ステータス（application/graphql-response+json）。
+func requestErrorStatus(errs []*Error) int {
+	for _, e := range errs {
+		switch e.Code() {
+		case CodeUnauthenticated:
+			return http.StatusUnauthorized
+		case CodeInternal:
+			return http.StatusInternalServerError
+		}
+	}
+	return http.StatusBadRequest
+}
+
+// writeJSON は先に全体を JSON にしてから書く。変換に失敗したら（途中まで書かずに）500 と安全なエラーを返す。
+func writeJSON(w http.ResponseWriter, media string, status int, resp *Response) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		b, _ = json.Marshal(&Response{Errors: []*Error{NewError(CodeInternal, "internal error: the response could not be encoded")}})
+		status = http.StatusInternalServerError
+	}
+	w.Header().Set("Content-Type", media+"; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(&Response{Errors: errs})
+	_, _ = w.Write(append(b, '\n'))
+}
+
+func writeErrors(w http.ResponseWriter, media string, status int, errs ...*Error) {
+	writeJSON(w, media, status, &Response{Errors: errs})
 }
