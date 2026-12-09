@@ -191,7 +191,7 @@ func TestNoSecretsInResponseLogsTracesAudit(t *testing.T) {
 	var bodies []string
 	for _, q := range []string{
 		`{ item(id: "` + argSecret + `") { id } }`, // 取得元のエラー（DSN を含む）
-		`{ items { nodes { id detail } } }`,         // Batch の panic
+		`{ items { nodes { id detail } } }`,        // Batch の panic
 	} {
 		if q == `{ items { nodes { id detail } } }` {
 			c.srcErr = nil

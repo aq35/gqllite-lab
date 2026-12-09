@@ -401,6 +401,9 @@ func (h *Handler) logRequest(r *http.Request, req Request, principal *Principal,
 		"gqllite_version", Version,
 		"schema_hash", h.exec.SchemaHash(),
 	}
+	if resp.Stats.UntrustedDocument {
+		attrs = append(attrs, "untrusted_document", true)
+	}
 	if tid := TraceIDFrom(r.Context()); tid != "" {
 		attrs = append(attrs, "trace_id", tid)
 	}
@@ -411,7 +414,7 @@ func (h *Handler) logRequest(r *http.Request, req Request, principal *Principal,
 		attrs = append(attrs, "app."+k, v)
 	}
 	level := slog.LevelInfo
-	if resp.Stats.Outcome != OutcomeSuccess {
+	if resp.Stats.Outcome != OutcomeSuccess || resp.Stats.UntrustedDocument {
 		level = slog.LevelWarn // 部分的な失敗（HTTP 200 でも）を含めて、成功以外は警告にする
 	}
 	h.log.Log(r.Context(), level, "graphql", attrs...)

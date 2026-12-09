@@ -102,7 +102,7 @@ PostgreSQL なら `psql gqllite -f example/carrier/db/schema_postgres.sql -f exa
 ブラウザで http://localhost:8080/playground/ を開く（Vue 製。CDN を使わない）。Debug にチェックを入れて実行すると、発行した SQL・階層ごとの取得と Batch・時間が Debug タブに出る。起動時に、登録した列を `information_schema` と照合する（読み取りのみ。列が無ければ起動しない）。
 JWT の設定（`GQLLITE_JWT_ISSUER`・`GQLLITE_JWT_AUDIENCE`・`GQLLITE_JWT_JWKS_URL` または `GQLLITE_JWT_HMAC_SECRET`）が無ければ、開発用の `HeaderAuthenticator`（`X-Tenant-ID` / `X-User-ID` / `X-Roles` を信用する）を使う。
 `GQLLITE_ENV=production` にすると Playground・introspection・debug が無効になり、内部エラーはマスクされる。このときヘッダー認証のままでは起動しない。
-Persisted Query は `GQLLITE_PERSISTED=apq|trusted` と `GQLLITE_TRUSTED_DOCUMENTS=<JSON ファイル>`。
+Persisted Query は `GQLLITE_PERSISTED=apq|trusted-report|trusted` と `GQLLITE_TRUSTED_DOCUMENTS=<JSON ファイル>`。
 
 ## テスト
 

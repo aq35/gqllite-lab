@@ -88,6 +88,9 @@ func Hooks(tp trace.TracerProvider, opts ...Option) gqllite.Hooks {
 					attribute.Float64("gqllite.queue_wait_ms", float64(r.Stats.QueueWait.Microseconds())/1000),
 					attribute.Int("gqllite.errors", len(r.Errors)),
 				)
+				if r.Stats.UntrustedDocument {
+					span.SetAttributes(attribute.Bool("gqllite.untrusted_document", true))
+				}
 				if len(r.Stats.Access) > 0 {
 					list := make([]string, 0, len(r.Stats.Access))
 					for _, a := range r.Stats.Access {

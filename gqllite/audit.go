@@ -39,6 +39,8 @@ type AuditEvent struct {
 	GqlliteVersion string           `json:"gqlliteVersion,omitempty"`
 	ServiceVersion string           `json:"serviceVersion,omitempty"`
 	SchemaHash     string           `json:"schemaHash,omitempty"`
+	// UntrustedDocument は許可リストに無いクエリだった（PersistedTrustedReport）
+	UntrustedDocument bool `json:"untrustedDocument,omitempty"`
 	// Dropped は Kind = "gap" のとき、このイベントより前に失ったイベントの数。
 	Dropped int64 `json:"dropped,omitempty"`
 }
@@ -125,7 +127,7 @@ func (a *Auditor) Hooks() Hooks {
 		return ctx, func(r *Response) {
 			ev := AuditEvent{Kind: "request", Time: start.UTC(), RequestID: info.RequestID, TraceID: info.TraceID,
 				OperationName: info.OperationName, OperationHash: r.Stats.OperationHash, Outcome: r.Stats.Outcome,
-				Access: r.Stats.Access, Denied: r.Stats.Denied, DurationMs: float64(time.Since(start).Microseconds()) / 1000,
+				Access: r.Stats.Access, Denied: r.Stats.Denied, UntrustedDocument: r.Stats.UntrustedDocument, DurationMs: float64(time.Since(start).Microseconds()) / 1000,
 				GqlliteVersion: Version, ServiceVersion: a.eng.cfg.ServiceVersion, SchemaHash: a.eng.SchemaHash()}
 			if p := info.Principal; p != nil {
 				ev.Tenant, ev.Subject = p.TenantID, p.Subject

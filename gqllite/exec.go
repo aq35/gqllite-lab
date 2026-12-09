@@ -65,6 +65,8 @@ type Stats struct {
 	Access        []AccessDecision  // Policy の判定（判定した順）
 	Denied        []Denial          // フィールド認可で拒否したフィールドと規則
 	Annotations   map[string]string // アプリの注釈（Annotate）
+	// UntrustedDocument は PersistedTrustedReport で、許可リストに無いクエリを受け付けたこと
+	UntrustedDocument bool
 }
 
 // MarshalJSON は仕様どおりの形（data → errors の順）で書き出す。
@@ -333,6 +335,10 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 		return resp
 	}
 	req.Query = query
+	if e.cfg.PersistedQueries == PersistedTrustedReport {
+		_, trusted := e.cfg.TrustedDocuments[QueryHash(query)]
+		resp.Stats.UntrustedDocument = !trusted
+	}
 
 	// 1. パースと検証（結果はクエリ文字列単位でキャッシュ）
 	doc, gerrs, hit := e.load(req.Query)
