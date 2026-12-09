@@ -178,6 +178,19 @@ func Register(r *gqllite.Registry, svc *fleet.Service) {
 		ok := domain.ReturnHomeAvailable(m.Val.Mode, m.Val.BatteryPct, domain.IsStale(m.Val.ObservedAt, m.Val.FetchedAt))
 		return &ok
 	}))
+	// 値のリスト（[Capability!]・[String!]）。スナップショットが無ければ null、何もなければ空のリスト
+	d.Field("capabilities", gqllite.Derive1(snap, func(m gqllite.Maybe[Reading]) []string {
+		if !m.OK {
+			return nil
+		}
+		return domain.Capabilities(m.Val.Mode, m.Val.BatteryPct, domain.IsStale(m.Val.ObservedAt, m.Val.FetchedAt))
+	}))
+	d.Field("reasonCodes", gqllite.Derive1(snap, func(m gqllite.Maybe[Reading]) []string {
+		if !m.OK {
+			return nil
+		}
+		return domain.ReasonCodes(m.Val.Mode, m.Val.BatteryPct, domain.IsStale(m.Val.ObservedAt, m.Val.FetchedAt))
+	}))
 	d.Field("flights", gqllite.HasManyFrom(droneID, flightList))
 
 	t := gqllite.BindSource[Reading](r, "Telemetry")

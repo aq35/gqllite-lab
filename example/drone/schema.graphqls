@@ -32,11 +32,16 @@ type Drone {
   batteryLevel: BatteryLevel
   stale: Boolean
   returnHomeAvailable: Boolean
+  "いまの状態で UI に出してよい操作（テレメトリが無ければ null、何もできなければ空のリスト）"
+  capabilities: [Capability!]
+  "操作が制限されている理由（制限がなければ空のリスト）"
+  reasonCodes: [String!]
   "飛行記録（新しい順、同時刻は ID の降順）"
   flights(first: Int, after: String): FlightConnection!
 }
 
 enum BatteryLevel { HIGH MEDIUM LOW CRITICAL }
+enum Capability { HOLD RETURN_HOME LAND TAKE_OFF }
 enum FlightMode { IDLE FLYING RETURNING LANDED }
 
 type Telemetry {

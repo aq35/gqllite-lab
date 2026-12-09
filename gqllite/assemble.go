@@ -61,6 +61,7 @@ func (o *ordered) MarshalJSON() ([]byte, error) {
 }
 
 type assembler struct {
+	items   int // 値のリストの要素の合計（観測用）
 	st      *execState
 	mask    bool
 	errs    []*Error
@@ -121,9 +122,7 @@ func extend(path []any, seg any) []any {
 // fail はエラーを記録し、n の位置が Nullable なら (nil, true)、Non-Null なら (nil, false)（親へ伝播）を返す。
 func (a *assembler) fail(n *respNode, path []any, err error) (any, bool) {
 	if err != nil {
-		e := toPublic(a.st.e.mapError(a.st.ctx, err), a.mask)
-		e.Path, e.Locations = path, n.locs
-		a.record(e)
+		a.recordAt(n, path, err)
 	}
 	return nil, !nonNull(n.typ)
 }
@@ -202,14 +201,7 @@ func (a *assembler) field(n *respNode, row *rowData, path []any) (any, bool) {
 		if res.err != nil {
 			return a.fail(n, path, res.err)
 		}
-		v, err := a.serialize(n.typ, res.v)
-		if err != nil {
-			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: %w", n.parent, n.name, err)})
-		}
-		if v == nil && nonNull(n.typ) {
-			return a.fail(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s.%s: non-null field resolved to null", n.parent, n.name)})
-		}
-		return v, true
+		return a.complete(n, n.typ, res.v, path)
 	case respOneOf:
 		d := row.vals[n.rel.parentKey]
 		if d.err != nil {
@@ -302,6 +294,94 @@ func (a *assembler) field(n *respNode, row *rowData, path []any) (any, bool) {
 		}
 	}
 	return nil, true
+}
+
+// complete は葉の値（スカラー・列挙型と、それらのリスト）を型 t に従って完了する（GraphQL 仕様 6.4.3 CompleteValue）。
+// 戻り値の false は「この位置は Non-Null なのに null になった」ことを表し、呼び出し側が null を外側へ伝播する。
+// エラーは最初に失敗した位置で 1 回だけ記録する（伝播の途中では記録しない）。
+func (a *assembler) complete(n *respNode, t *ast.Type, v any, path []any) (any, bool) {
+	where := n.parent + "." + n.name
+	if isNullValue(v) {
+		if t != nil && t.NonNull {
+			hint := ""
+			if t.Elem != nil {
+				hint = " (return an empty slice, not nil, for an empty list)"
+			}
+			a.recordAt(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s: non-null value resolved to null%s", where, hint)})
+			return nil, false
+		}
+		return nil, true
+	}
+	if t.Elem != nil {
+		rv := derefValue(reflect.ValueOf(v))
+		if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+			a.recordAt(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s: %s is not a list", where, rv.Type())})
+			return nil, !t.NonNull
+		}
+		if max := a.cfg.MaxValueListLength; max > 0 && rv.Len() > max {
+			a.recordAt(n, path, NewError(CodeResponseTooLarge, "list has %d items, the limit is %d", rv.Len(), max))
+			return nil, !t.NonNull
+		}
+		a.items += rv.Len()
+		out := make([]any, rv.Len())
+		for i := range out {
+			ev, ok := a.complete(n, t.Elem, rv.Index(i).Interface(), extend(path, i))
+			if !ok { // 要素が Non-Null で null になった: リスト全体を null にする
+				return nil, !t.NonNull
+			}
+			out[i] = ev
+		}
+		return out, true
+	}
+	s, err := a.serialize(t, v)
+	if err != nil {
+		a.recordAt(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s: %w", where, err)})
+		return nil, !t.NonNull
+	}
+	if s == nil && t.NonNull {
+		a.recordAt(n, path, &internalError{code: CodeInternal, err: fmt.Errorf("%s: non-null value resolved to null", where)})
+		return nil, false
+	}
+	return s, true
+}
+
+// recordAt は位置 path のエラーを記録する（null の伝播はしない）。
+func (a *assembler) recordAt(n *respNode, path []any, err error) {
+	e := toPublic(a.st.e.mapError(a.st.ctx, err), a.mask)
+	e.Path, e.Locations = path, n.locs
+	a.record(e)
+}
+
+// isNullValue は値が null として書かれるか（nil・nil ポインタ・nil の slice・Maybe の結果なし）。
+func isNullValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return true
+	}
+	if _, ok := maybeElem(rv.Type()); ok {
+		if !rv.FieldByName("OK").Bool() {
+			return true
+		}
+		rv = rv.FieldByName("Val")
+	}
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return true
+		}
+		rv = rv.Elem()
+	}
+	return (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
+
+// derefValue は Maybe・ポインタ・interface を外す（null でないことは確認済み）。
+func derefValue(rv reflect.Value) reflect.Value {
+	if _, ok := maybeElem(rv.Type()); ok {
+		rv = rv.FieldByName("Val")
+	}
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
+		rv = rv.Elem()
+	}
+	return rv
 }
 
 // list はリストを組み立てる。要素が null になり、要素型が Non-Null なら、リスト自体を null にする。

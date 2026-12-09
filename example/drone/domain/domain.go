@@ -27,6 +27,42 @@ func BatteryLevel(pct int) string {
 	return "CRITICAL"
 }
 
+// Capabilities は、いまの状態で UI に出してよい操作（表示用。順序は固定）。
+func Capabilities(mode string, pct int, stale bool) []string {
+	out := []string{} // 何もできないときは空のリスト（null ではない）
+	if stale {
+		return out
+	}
+	switch mode {
+	case "FLYING":
+		out = append(out, "HOLD")
+		if pct >= 5 {
+			out = append(out, "RETURN_HOME")
+		}
+		out = append(out, "LAND")
+	case "IDLE", "LANDED":
+		if pct >= 30 {
+			out = append(out, "TAKE_OFF")
+		}
+	}
+	return out
+}
+
+// ReasonCodes は、操作が制限されている理由（表示用。順序は固定。制限がなければ空）。
+func ReasonCodes(mode string, pct int, stale bool) []string {
+	out := []string{}
+	if stale {
+		out = append(out, "TELEMETRY_STALE")
+	}
+	if pct < 15 {
+		out = append(out, "BATTERY_LOW")
+	}
+	if mode == "RETURNING" {
+		out = append(out, "RETURNING")
+	}
+	return out
+}
+
 // ReturnHomeAvailable は「帰還」操作を UI に出してよいか（表示用の判断。実際の操作の可否はコマンド側が判断する）。
 // 飛行中で、テレメトリが新しく、バッテリーが残っていること。
 func ReturnHomeAvailable(mode string, pct int, stale bool) bool {

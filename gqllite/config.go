@@ -15,8 +15,10 @@ type Config struct {
 	DefaultPageSize int // first 省略時の件数（ListOption の DefaultFirst が優先）
 	// MaxCost は計画から見積もったコスト（おおよそ返しうる行数。cost.go）の上限。0 なら無制限
 	MaxCost int
-	// CostListEstimate はページングの無いリスト（HasMany のリスト・NestedList）1 つあたりの推定件数
+	// CostListEstimate はページングの無いリスト（HasMany のリスト・NestedList・値のリスト）1 つあたりの推定件数
 	CostListEstimate int
+	// MaxValueListLength はスカラー・列挙型のリスト（値のリスト）1 つの最大要素数。超えたらその位置を RESPONSE_TOO_LARGE にする。0 なら無制限
+	MaxValueListLength int
 
 	// I/O
 	DBConcurrency int // 1 階層・1 段の中で並列に実行する取得（SQL・Batch）の数
@@ -65,6 +67,7 @@ func DefaultConfig() Config {
 		DefaultPageSize:      20,
 		MaxCost:              20000,
 		CostListEstimate:     10,
+		MaxValueListLength:   1000,
 		DBConcurrency:        4,
 		BatchMaxKeys:         1000,
 		QueryTimeout:         10 * time.Second,
@@ -118,7 +121,7 @@ func (c Config) Validate() error {
 	if c.QueryTimeout <= 0 {
 		return fmt.Errorf("gqllite: config QueryTimeout must be > 0")
 	}
-	for name, v := range map[string]int{"ASTCacheSize": c.ASTCacheSize, "PlanCacheSize": c.PlanCacheSize, "MaxErrors": c.MaxErrors, "MaxAffectedPaths": c.MaxAffectedPaths, "MaxCost": c.MaxCost, "APQCacheSize": c.APQCacheSize} {
+	for name, v := range map[string]int{"ASTCacheSize": c.ASTCacheSize, "PlanCacheSize": c.PlanCacheSize, "MaxErrors": c.MaxErrors, "MaxAffectedPaths": c.MaxAffectedPaths, "MaxCost": c.MaxCost, "APQCacheSize": c.APQCacheSize, "MaxValueListLength": c.MaxValueListLength} {
 		if v < 0 {
 			return fmt.Errorf("gqllite: config %s must be >= 0 (got %d)", name, v)
 		}

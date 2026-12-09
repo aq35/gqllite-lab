@@ -380,6 +380,19 @@ func TestSnapshotConsistentWithinRequest(t *testing.T) {
 	eq(t, "next request battery", r.At("drone", "telemetry", "batteryPct"), float64(72))
 }
 
+// 値のリスト（ラッパーのオブジェクトなし）。null（テレメトリなし）と空のリストを区別する。
+func TestValueLists(t *testing.T) {
+	eng := newEngine(t, fleet.Fixture())
+	r := gqltest.Do(t, eng, admin, `{ drones { nodes { id caps: capabilities reasonCodes } } }`, nil)
+	noErrors(t, r)
+	eq(t, "d1 caps", r.At("drones", "nodes", 0, "caps"), []any{"HOLD", "RETURN_HOME", "LAND"})
+	eq(t, "d1 reasons", r.At("drones", "nodes", 0, "reasonCodes"), []any{})
+	eq(t, "d2 caps", r.At("drones", "nodes", 1, "caps"), []any{"TAKE_OFF"})
+	eq(t, "d3 caps (stale)", r.At("drones", "nodes", 2, "caps"), []any{})
+	eq(t, "d3 reasons", r.At("drones", "nodes", 2, "reasonCodes"), []any{"TELEMETRY_STALE", "BATTERY_LOW"})
+	eq(t, "d4 caps (no telemetry)", r.At("drones", "nodes", 3, "caps"), nil)
+}
+
 // 計算フィールドだけを選んでも、すべてを選んでも同じ結果になる。
 func TestIsolation(t *testing.T) {
 	eng := newEngine(t, fleet.Fixture())

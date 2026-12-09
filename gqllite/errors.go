@@ -25,6 +25,7 @@ const (
 	CodeNotFound             = "NOT_FOUND"
 	CodeTimeout              = "TIMEOUT"
 	CodeTooManyErrors        = "TOO_MANY_ERRORS"
+	CodeResponseTooLarge     = "RESPONSE_TOO_LARGE"
 	CodeInternal             = "INTERNAL_SERVER_ERROR"
 
 	// 内部扱いのコード（本番ではマスクして INTERNAL_SERVER_ERROR になる）

@@ -1108,10 +1108,10 @@ func (r *Registry) connection(f *ast.FieldDefinition) (connShape, error) {
 }
 
 // compatible は GraphQL の型と Go の型 rt の対応を検証する（設計書 §11.4）。
+//
+// リスト型（[T]・[T!]・[T]!・[T!]!、入れ子も可）には Go の slice・array を対応させ、要素の型を再帰的に照合する。
+// Nullable の位置は nil になりうる型（Maybe・ポインタ・slice）でよい。nil の slice は null、空の slice は [] になる。
 func (r *Registry) compatible(t *ast.Type, rt reflect.Type) error {
-	if t.Elem != nil {
-		return fmt.Errorf("list-typed value fields are not supported")
-	}
 	if elem, ok := maybeElem(rt); ok {
 		if t.NonNull {
 			return fmt.Errorf("%s may have no result; bind it to a nullable field or wrap it with Must", rt)
@@ -1123,6 +1123,18 @@ func (r *Registry) compatible(t *ast.Type, rt reflect.Type) error {
 			return fmt.Errorf("%s may be nil but the field is non-null", rt)
 		}
 		rt = rt.Elem()
+	}
+	if t.Elem != nil {
+		if rt.Kind() != reflect.Slice && rt.Kind() != reflect.Array {
+			return fmt.Errorf("Go type %s cannot be returned as a list %s (use a slice)", rt, t)
+		}
+		if err := r.compatible(t.Elem, rt.Elem()); err != nil {
+			return fmt.Errorf("list element: %w", err)
+		}
+		return nil
+	}
+	if rt.Kind() == reflect.Slice && rt.Elem().Kind() != reflect.Uint8 {
+		return fmt.Errorf("Go type %s is a slice but %s is not a list", rt, t)
 	}
 	name := t.Name()
 	def := r.schema.Types[name]
