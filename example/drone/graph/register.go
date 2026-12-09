@@ -8,6 +8,7 @@ package graph
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"time"
 
 	drone "github.com/aq35/gqllite-lab/example/drone"
@@ -123,9 +124,18 @@ func Register(r *gqllite.Registry, svc fleet.Reader) {
 			}
 			now := svc.Now()
 			out := make(map[fleet.DroneID]Reading, len(m))
+			var maxVersion int64
+			stale := 0
 			for id, s := range m {
 				out[id] = Reading{Snapshot: s, FetchedAt: now}
+				maxVersion = max(maxVersion, s.Version)
+				if domain.IsStale(s.ObservedAt, now) {
+					stale++
+				}
 			}
+			// 追跡用の注釈（低カーディナリティの値だけ）: このリクエストが読んだ版と、古い観測の数
+			gqllite.Annotate(ctx, "snapshot.version.max", strconv.FormatInt(maxVersion, 10))
+			gqllite.Annotate(ctx, "snapshot.stale", strconv.Itoa(stale))
 			return gqllite.BatchResult[fleet.DroneID, Reading]{Values: out, Errors: errs}, nil
 		})
 
@@ -275,7 +285,11 @@ func MapError(ctx context.Context, err error) *gqllite.Error {
 		}
 		e.Extensions["params"] = params
 	}
-	if id := apperr.RequestID(ctx); id != "" {
+	id := apperr.RequestID(ctx)
+	if id == "" {
+		id = gqllite.RequestIDFrom(ctx) // gqllite の Handler が検証して入れた ID
+	}
+	if id != "" {
 		e.Extensions["requestId"] = id
 	}
 	return e

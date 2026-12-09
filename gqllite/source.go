@@ -161,6 +161,7 @@ type sourceDef struct {
 
 	maxKeys, maxFirst, defaultFirst int
 	timeout                         time.Duration
+	limit                           limiter // SourceConcurrency
 }
 
 func (d *sourceDef) String() string { return "source " + d.name }
@@ -421,6 +422,7 @@ func (st *execState) prepareSources(sets []*objectSet) ([]*sourceGroup, []func()
 			if g.src.kind == sourceItem {
 				// 取得済みの部分が足りない結果は再利用しない（呼び直す）
 				if m, ok := st.memoGet(g.src.id, keyOf(k)); ok && (m.err != nil || !m.ok || covers(m.parts, g.parts)) {
+					st.memoHits.Add(1)
 					if m.err != nil {
 						g.errs[keyOf(k)] = m.err
 					} else if m.ok {
@@ -449,7 +451,7 @@ func (st *execState) rootValue(s *objectSet, state *setState) {
 	v, err := func() (v any, err error) {
 		defer func() {
 			if p := recover(); p != nil {
-				err = &internalError{code: CodeInternal, err: fmt.Errorf("%s panicked: %v", s.src, p)}
+				err = st.e.panicked("value", s.src.name, p)
 			}
 		}()
 		return s.src.value(st.ctx, st.principal)
@@ -480,10 +482,14 @@ func (st *execState) callSource(g *sourceGroup, keys []any) {
 	err := aerr
 	if err == nil && !acc.Denied() {
 		err = func() (err error) {
+			leave, err := g.src.limit.enter(ctx)
+			if err != nil {
+				return err
+			}
+			defer leave()
 			defer func() {
 				if p := recover(); p != nil {
-					st.e.log.Error("gqllite: source panicked", "source", g.src.name, "panic", fmt.Sprint(p))
-					err = &internalError{code: CodeInternal, err: fmt.Errorf("%s panicked: %v", g.src, p)}
+					err = st.e.panicked("source", g.src.name, p)
 				}
 			}()
 			if g.src.kind == sourceItem {

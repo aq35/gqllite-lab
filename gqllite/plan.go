@@ -1,6 +1,7 @@
 package gqllite
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"hash/fnv"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,6 +180,7 @@ type queryPlan struct {
 	vars    map[string]any
 	cost    int64
 	rows    map[*objectSet]int64 // 集合ごとの推定行数
+	denials []Denial             // フィールド認可で拒否したフィールドと規則（観測用。並べ替え済み・重複なし）
 }
 
 // ==== 計画の組み立て ====
@@ -198,6 +201,7 @@ type planner struct {
 	sets      []*objectSet
 	setIndex  map[setKey]*objectSet
 	clones    map[cloneKey]*node
+	denials   map[Denial]bool
 	args      map[*ast.Field]map[string]any // 変換済みの引数（coerceOperation）
 }
 
@@ -237,6 +241,10 @@ func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[
 		return nil, NewError(CodeTooManyAliases, "query uses %d aliases, the limit is %d", p.aliases, cfg.MaxAliases)
 	}
 	plan := &queryPlan{root: root, sets: p.sets, depth: p.depth, aliases: p.aliases, vars: vars}
+	for d := range p.denials {
+		plan.denials = append(plan.denials, d)
+	}
+	slices.SortFunc(plan.denials, func(a, b Denial) int { return cmp.Or(cmp.Compare(a.Field, b.Field), cmp.Compare(a.Rule, b.Rule)) })
 	for _, s := range p.sets {
 		s.eval, s.maxDepth = evalOrder(s.needed)
 		for len(plan.levels) < s.level {
@@ -505,6 +513,14 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		if (fd.role != "" && !p.principal.HasRole(fd.role)) || (fd.perm != "" && !p.perms[fd.perm]) {
 			// フィールド認可：拒否したフィールドの値は計画に入れない（そのフィールドだけが必要とする列は取得しない）
 			n.kind = respDenied
+			rule := "perm:" + fd.perm
+			if fd.role != "" && !p.principal.HasRole(fd.role) {
+				rule = "role:" + fd.role
+			}
+			if p.denials == nil {
+				p.denials = map[Denial]bool{}
+			}
+			p.denials[Denial{Field: obj.gqlName + "." + f0.Name, Rule: rule}] = true
 			if p.principal == nil || p.principal.Subject == "" {
 				n.denied = NewError(CodeUnauthenticated, "authentication required")
 			} else {

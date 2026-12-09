@@ -141,7 +141,7 @@ func (e *Engine) mapError(ctx context.Context, err error) (out error) {
 	}
 	defer func() {
 		if p := recover(); p != nil {
-			e.log.Error("gqllite: error mapper panicked", "panic", fmt.Sprint(p))
+			_ = e.panicked("error mapper", "", p)
 			out = err
 		}
 	}()

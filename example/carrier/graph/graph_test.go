@@ -835,6 +835,17 @@ func TestDebugExtension(t *testing.T) {
 		if len(d.SQL) == 0 || !strings.Contains(strings.ReplaceAll(d.SQL[0].Text, `"`, "`"), "FROM `carriers`") {
 			t.Errorf("sql = %+v", d.SQL)
 		}
+		// バインド値（テナント ID・キー）は既定では型だけ（issue #4）
+		if len(d.SQL) > 0 && len(d.SQL[0].Args) == 0 {
+			t.Errorf("no bind values recorded: %+v", d.SQL[0])
+		}
+		for _, s := range d.SQL {
+			for _, a := range s.Args {
+				if str, ok := a.(string); !ok || !strings.HasPrefix(str, "<") {
+					t.Errorf("bind value is not redacted: %#v in %s", a, s.Text)
+				}
+			}
+		}
 		if len(d.Sets) != 3 || d.TimingMs["total"] <= 0 {
 			t.Errorf("sets = %d timing = %v", len(d.Sets), d.TimingMs)
 		}

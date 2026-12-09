@@ -90,6 +90,7 @@ type debugCollector struct {
 	start  time.Time
 	last   time.Time
 	levels map[int]*DebugLevel
+	binds  bool // SQL のバインド値をそのまま出す（Config.DebugBindValues）
 }
 
 func newDebugCollector() *debugCollector {
@@ -207,7 +208,11 @@ func (d *debugCollector) batch(ev BatchEvent) {
 func (d *debugCollector) sql(t sqlrepo.StatementTrace) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.out.SQL = append(d.out.SQL, DebugSQL{Text: t.SQL, Args: t.Args, Rows: t.Rows, Ms: ms(t.Elapsed), Error: errString(t.Err), Memory: t.Memory})
+	args := t.Args
+	if !d.binds {
+		args = redactArgs(args)
+	}
+	d.out.SQL = append(d.out.SQL, DebugSQL{Text: t.SQL, Args: args, Rows: t.Rows, Ms: ms(t.Elapsed), Error: errString(t.Err), Memory: t.Memory})
 }
 
 func (d *debugCollector) finish(resp *Response) {

@@ -66,6 +66,9 @@ func (s *Store) WithPrefix(prefix string) *Store {
 // PrefixDDL は DDL のテーブル名・索引名の接頭辞 "fleet_" を prefix に置き換える。
 func PrefixDDL(ddl, prefix string) string { return strings.ReplaceAll(ddl, "fleet_", prefix) }
 
+// Ping は DB に届くかを確かめる（readiness の確認に使う）。
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
 // Now は時計。
 func (s *Store) Now() time.Time { return s.now() }
 

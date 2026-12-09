@@ -138,7 +138,7 @@ func (st *execState) access(p *Policy) (Access, error) {
 	acc, err := func() (acc Access, err error) {
 		defer func() {
 			if v := recover(); v != nil {
-				err = &internalError{code: CodeInternal, err: fmt.Errorf("policy %s panicked: %v", p.name, v)}
+				err = st.e.panicked("policy", p.name, v)
 			}
 		}()
 		if st.principal == nil {
@@ -150,6 +150,7 @@ func (st *execState) access(p *Policy) (Access, error) {
 		st.accesses = map[*Policy]accessResult{}
 	}
 	st.accesses[p] = accessResult{acc, err}
+	st.decisions = append(st.decisions, decisionOf(p.name, acc, err))
 	st.dbg.access(p.name, acc, err)
 	return acc, err
 }

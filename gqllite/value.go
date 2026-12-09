@@ -581,7 +581,8 @@ type batchDef struct {
 	name    string
 	timeout time.Duration
 	maxKeys int
-	each    bool // LoadEach（キー 1 件ずつ呼ぶ。N+1 防止の保証範囲外）
+	each    bool    // LoadEach（キー 1 件ずつ呼ぶ。N+1 防止の保証範囲外）
+	limit   limiter // Concurrency
 	call    func(ctx context.Context, s scope.Tenant, p *Principal, keys []any) (map[any]any, map[any]error, error)
 	wrap    func(v any, ok bool) any
 }

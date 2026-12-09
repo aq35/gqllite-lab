@@ -17,19 +17,20 @@ import (
 // Registry は公開スキーマと、Go コードで宣言した解決方法の対応を持つ。
 // 登録が終わったら gqllite.New に渡す。gqllite.New が起動時の検証をまとめて行う。
 type Registry struct {
-	schema  *ast.Schema
-	tables  []*tableDef
-	objects map[string]*objectDef // GraphQL の型名 → 定義
-	root    map[string]*rootField
-	rootSeq []string
-	scalars map[string]func(any) (any, error)
-	inputs  map[string]scalarInput
-	errs    []error
-	columns []*node      // validate で集めた、使われているすべての列
-	batches []*batchDef  // validate で集めた、使われているすべての Batch / LoadEach
-	sources []*sourceDef // NewItemSource・NewListSource で登録した取得元
-	permFn  func(p *Principal, perm string) bool
-	perms   []string // validate で集めた RequirePermission の権限名（並べ替え済み）
+	schema     *ast.Schema
+	schemaHash string // SDL の SHA-256（追跡に使う）
+	tables     []*tableDef
+	objects    map[string]*objectDef // GraphQL の型名 → 定義
+	root       map[string]*rootField
+	rootSeq    []string
+	scalars    map[string]func(any) (any, error)
+	inputs     map[string]scalarInput
+	errs       []error
+	columns    []*node      // validate で集めた、使われているすべての列
+	batches    []*batchDef  // validate で集めた、使われているすべての Batch / LoadEach
+	sources    []*sourceDef // NewItemSource・NewListSource で登録した取得元
+	permFn     func(p *Principal, perm string) bool
+	perms      []string // validate で集めた RequirePermission の権限名（並べ替え済み）
 }
 
 // NewRegistry は公開スキーマ（SDL）を読み込む。スキーマには gqllite 独自のディレクティブを書かない。
@@ -43,10 +44,11 @@ func NewRegistry(sdl string) (*Registry, error) {
 		d.Description = strings.Replace(d.Description, "`String`scalar", "`String` scalar", 1)
 	}
 	r := &Registry{
-		schema:  schema,
-		objects: map[string]*objectDef{},
-		root:    map[string]*rootField{},
-		scalars: map[string]func(any) (any, error){},
+		schemaHash: OperationHash(sdl),
+		schema:     schema,
+		objects:    map[string]*objectDef{},
+		root:       map[string]*rootField{},
+		scalars:    map[string]func(any) (any, error){},
 	}
 	ScalarInput(r, "DateTime", parseDateTimeInput)
 	r.scalars["DateTime"] = func(v any) (any, error) {
