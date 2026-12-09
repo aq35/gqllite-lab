@@ -294,15 +294,25 @@ func (h *Handler) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	)
 
 	// application/json では GraphQL の応答は常に 200。
-	// application/graphql-response+json では data を返さない（要求エラー）なら 4xx、data があれば（null でも）200。
+	// application/graphql-response+json（GraphQL over HTTP draft 5.4）: data が無い（要求エラー）なら 4xx/5xx、
+	// data があってエラーも有る（部分的な成功・data が null を含む）なら 294、エラーが無ければ 200。
 	status := http.StatusOK
-	if media == mediaGraphQLResponse && !resp.HasData {
-		status = requestErrorStatus(resp.Errors)
+	if media == mediaGraphQLResponse {
+		switch {
+		case !resp.HasData:
+			status = requestErrorStatus(resp.Errors)
+		case len(resp.Errors) > 0:
+			status = StatusPartialSuccess
+		}
 	}
 	writeJSON(w, media, status, resp)
 }
 
+// StatusPartialSuccess は GraphQL over HTTP draft の「部分的な成功」（data とエラーの両方がある応答）。
+const StatusPartialSuccess = 294
+
 // requestErrorStatus は data を返さない応答の HTTP ステータス（application/graphql-response+json）。
+// 構文エラー・本文の誤り・Persisted Query の誤りは 400、検証・operation の選択・変数や引数の変換・制限の超過は 422。
 func requestErrorStatus(errs []*Error) int {
 	for _, e := range errs {
 		switch e.Code() {
@@ -310,9 +320,11 @@ func requestErrorStatus(errs []*Error) int {
 			return http.StatusUnauthorized
 		case CodeInternal:
 			return http.StatusInternalServerError
+		case CodeParseFailed, CodeBadRequest, CodePersistedNotFound, CodePersistedMismatch, CodePersistedNotAllowed, CodePersistedOff:
+			return http.StatusBadRequest
 		}
 	}
-	return http.StatusBadRequest
+	return http.StatusUnprocessableEntity
 }
 
 // writeJSON は先に全体を JSON にしてから書く。変換に失敗したら（途中まで書かずに）500 と安全なエラーを返す。

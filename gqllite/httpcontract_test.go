@@ -42,12 +42,13 @@ func TestHTTPAcceptNegotiation(t *testing.T) {
 		{"q-values are honoured", ok, mGQL + ";q=0.5, " + mJSON, 200, mJSON},
 		{"tie prefers graphql-response+json", ok, mJSON + ", " + mGQL, 200, mGQL},
 		{"unsupported Accept", ok, "text/html", 406, mJSON},
-		// 検証エラー（data なし）: graphql-response+json は 400、application/json は 200
-		{"validation error, graphql-response+json", invalid, mGQL, 400, mGQL},
+		// 検証エラー（data なし）: graphql-response+json は 422、application/json は 200
+		{"validation error, graphql-response+json", invalid, mGQL, 422, mGQL},
 		{"validation error, application/json", invalid, mJSON, 200, mJSON},
 		{"parse error, graphql-response+json", `{"query":"{"}`, mGQL, 400, mGQL},
-		{"unknown operation, graphql-response+json", `{"query":"query A { __typename }","operationName":"B"}`, mGQL, 400, mGQL},
-		{"bad variable, graphql-response+json", `{"query":"query($n: Int) { items(first: $n) { nodes { name } } }","variables":{"n":"x"}}`, mGQL, 400, mGQL},
+		{"unknown operation, graphql-response+json", `{"query":"query A { __typename }","operationName":"B"}`, mGQL, 422, mGQL},
+		{"bad variable, graphql-response+json", `{"query":"query($n: Int) { items(first: $n) { nodes { name } } }","variables":{"n":"x"}}`, mGQL, 422, mGQL},
+		{"bad argument literal, graphql-response+json", `{"query":"{ items(first: 2147483648) { nodes { name } } }"}`, mGQL, 422, mGQL},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -64,9 +65,12 @@ func TestHTTPAcceptNegotiation(t *testing.T) {
 			}
 		})
 	}
-	// data があれば（部分的な失敗・null でも）graphql-response+json でも 200
+	// data があってエラーもある（data が null でも）なら graphql-response+json は 294（部分的な成功）、application/json は 200
+	if w := post(h, `{"query":"{ items { nodes { name } } }"}`, "application/json", map[string]string{"Accept": mJSON}); w.Code != 200 {
+		t.Fatalf("data null (json): %d %s", w.Code, w.Body)
+	}
 	w := post(h, `{"query":"{ items { nodes { name } } }"}`, "application/json", map[string]string{"Accept": mGQL})
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"data":null`) || !strings.Contains(w.Body.String(), "UNAUTHENTICATED") {
+	if w.Code != gqllite.StatusPartialSuccess || !strings.Contains(w.Body.String(), `"data":null`) || !strings.Contains(w.Body.String(), "UNAUTHENTICATED") {
 		t.Fatalf("data null: %d %s", w.Code, w.Body)
 	}
 }

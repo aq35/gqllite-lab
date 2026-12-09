@@ -68,3 +68,23 @@ jobs:
         run: npm run build
       - name: embedded dist is up to date
         run: git diff --exit-code -- ../gqllite/playground/dist || (echo "run 'npm run build' in playground/ and commit gqllite/playground/dist" && exit 1)
+
+  conformance:
+    # gqllite の結果を graphql-js（conformance/package.json で固定した版）と比べる。docs/conformance.md
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: conformance/package-lock.json
+      - run: npm ci
+        working-directory: conformance
+      - name: export gqllite results
+        run: GQLLITE_CONFORMANCE_OUT=$RUNNER_TEMP/gqllite.json go test -count=1 -run TestConformanceExport ./gqllite
+      - name: compare with graphql-js
+        run: node conformance/compare.mjs $RUNNER_TEMP/gqllite.json

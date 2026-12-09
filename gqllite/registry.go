@@ -38,6 +38,10 @@ func NewRegistry(sdl string) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gqllite: load schema: %w", err)
 	}
+	// gqlparser の組み込みの説明の誤記を、仕様（graphql-js）と同じ文に直す
+	if d := schema.Types["String"]; d != nil {
+		d.Description = strings.Replace(d.Description, "`String`scalar", "`String` scalar", 1)
+	}
 	r := &Registry{
 		schema:  schema,
 		objects: map[string]*objectDef{},

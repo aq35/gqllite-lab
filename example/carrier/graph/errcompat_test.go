@@ -84,9 +84,9 @@ fragment F on Carrier { estimatedArrival }`)
 	})
 	t.Run("request errors omit data", func(t *testing.T) {
 		for _, q := range []string{
-			`{ carrier(id: "1") { nope } }`,                   // 検証エラー
-			`{ carrier(id: "1") { name `,                      // 構文エラー
-			`query($id: ID!) { carrier(id: $id) { name } }`,   // 変数の不足
+			`{ carrier(id: "1") { nope } }`,                    // 検証エラー
+			`{ carrier(id: "1") { name `,                       // 構文エラー
+			`query($id: ID!) { carrier(id: $id) { name } }`,    // 変数の不足
 			`{ carriers(first: 2147483648) { nodes { id } } }`, // 引数の変換エラー
 		} {
 			r := exec(q)
