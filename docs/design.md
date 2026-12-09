@@ -1447,3 +1447,18 @@ d.Field("serialNumber", gqllite.Part("serial", func(x fleet.Drone) string { retu
 | 1 つだけ選んだときと全部選んだときの一致 | `TestIsolation`、`TestIsolationOnBothSources`（メモリ・DB） |
 | 契約テスト（能力で選ぶ、2 実装以上） | `TestSourceContract` |
 | 変更シナリオのコスト | `docs/change-scenarios.md` |
+
+## 22. 運用（v0.5、issue #4）
+
+情報の境界・負荷の制御・追跡・監視と監査・変更の確認・バージョンの方針は [operations.md](operations.md)、障害の対応は [runbook.md](runbook.md) に分けた。設計上の判断だけをここに残す。
+
+| 判断 | 理由 |
+|---|---|
+| 枠の制御は `Engine.Execute` の入口（パースの前）で行う | HTTP 以外から呼んでも効く。パース・検証も CPU を使う |
+| テナントの枠は「実行中＋待ち」で数え、0 になったら表から消す | 1 テナントが待ち行列も占有しない。表の大きさに別の上限・掃除が要らない |
+| 拒否は GraphQL のエラー（`OVERLOADED`）にし、HTTP は 503 | クライアントは同じ形で読める。ロードバランサー・再試行の制御は HTTP のステータスで判断できる |
+| 再試行しない | 冪等かを gqllite は知らない。過負荷のときに下流の負荷を増やさない |
+| テレメトリにはメッセージではなく分類（`ErrorType`）を出す | DB のエラーは DSN・SQL・バインド値を含みうる。分類は低カーディナリティで集計にも使える |
+| 監査は非同期・上限つきで、欠落を gap として送る | 監査の障害でリクエストを止めない。黙って捨てない（送り先が欠落を検出できる） |
+| Outcome は応答だけから決める（`Classify`） | ログ・トレース・メトリクス・監査で同じ値になる |
+| `trusted-report` を足す | 許可リストの強制の前に観測でき、設定だけで戻せる |

@@ -66,6 +66,18 @@ issue #3 で加えたもの（`docs/design.md` §21、`docs/change-scenarios.md`
 | 版を固定した詳細 | `Batch` のキーに版を入れる（`fleet.VersionKey`）。取れない版は null と `VERSION_UNAVAILABLE` |
 | 契約テスト | `gqltest.SourceContract{...}.Run(t)`（能力ごとに選ぶ。期待値は仕様から書く） |
 
+issue #4 で加えたもの（`docs/operations.md`、`docs/runbook.md`）。
+
+| 機能 | 例 |
+|---|---|
+| 情報の境界 | ログ・トレース・監査にはコード・分類（`gqllite.ErrorType`）・ハッシュだけ。panic の値・SQL のバインド値・エラーのメッセージは既定で出さない |
+| 負荷の制御 | `MaxInFlight`・`MaxQueued`・`MaxQueueWait`・`MaxInFlightPerTenant`・`MaxInFlightAnonymous` → `OVERLOADED`（503）。`gqllite.SourceConcurrency(n)`、`MaxResponseBytes` |
+| 追跡 | `X-Request-ID`・`traceparent` の検証、`operation_hash`、`Outcome`、Policy の判定・拒否の規則、`gqllite.Annotate`、`otelgqllite.Metrics` |
+| 監査 | `gqllite.NewAuditor(eng, sink, gqllite.AuditConfig{}, logger)`（上限つき・欠落は gap で通知） |
+| 稼働の確認 | `/healthz`・`/readyz`・`h.AddReadyCheck`・`h.Drain()` |
+| 変更の確認 | `gqllite diff old.graphqls new.graphqls`、`gqltest.Golden`・`gqltest.QueryReport`、fuzz、govulncheck（CI） |
+| Trusted Documents の移行 | `PersistedQueries = "trusted-report"`（観測）→ `"trusted"`（強制） |
+
 公開フィールドに必要な列（計算の入力を含む）だけを `SELECT` し、同じ条件の取得はエイリアスや位置をまたいでまとめる。
 I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1 にならない）。
 
@@ -74,12 +86,13 @@ I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1
 | パス | 役割 |
 |---|---|
 | `gqllite/` | 登録 API（`value.go` `registry.go`）、計画（`plan.go`: FetchPlan と ResponsePlan）、実行（`exec.go`: 階層 × 段）、組み立てと null 伝播（`assemble.go`）、introspection、HTTP（`handler.go`）、Playground の配信（`playground.go`）、デバッグ表示（`debug.go`）、`explain.go`、DB 照合（`verify.go`） |
-| `gqllite/gen`・`cmd/gqllite` | フィールド名定数のコード生成（`gqllite gen`） |
+| `gqllite/gen`・`cmd/gqllite` | フィールド名定数のコード生成（`gqllite gen`）とスキーマの変更の分類（`gqllite diff`） |
 | `playground/` | Vue 製 Playground のソース。ビルド結果は `gqllite/playground/dist` に入り、`go:embed` で同梱される |
 | `gqllite/scope` | テナントスコープの型。有効なスコープが無いと SQL を組み立てられない |
 | `gqllite/sqlrepo` | MySQL 8.0・PostgreSQL 向けの取得層（sqlx。方言は実行前に書き換える）。GraphQL を知らない。0 件の IN を発行しない、500 件ごとに分割、`ROW_NUMBER()` による親ごとのページング、Keyset カーソル。テスト用の `Memory` も同じ意味で動く |
 | `gqllite/gqltest` | テスト補助: I/O の記録（`Record`）、`CheckIsolation`、`BatchContract`、`SourceContract` |
-| `gqllite/otelgqllite` | OpenTelemetry のトレース（本体は OpenTelemetry に依存しない） |
+| `gqllite/otelgqllite` | OpenTelemetry のトレースとメトリクス（本体は OpenTelemetry に依存しない） |
+| `gqllite/schemadiff` | 公開スキーマの変更の分類（BREAKING・DANGEROUS・SAFE）。`gqllite diff` |
 | `gqllite/jwtauth` | JWT（HMAC・RSA・ECDSA・JWKS）を検証する `Authenticator` |
 | `example/carrier` | サンプル: 公開スキーマ、`domain`（純粋関数・標準ライブラリのみ）、`eta`・`licensing`・`weather`（外部サービス）、`graph`（登録＝唯一の接着層）、`db`（DDL とシード） |
 | `example/drone` | サービス由来のサンプル: `fleet`（ポート `Reader` とメモリの実装）、`fleetdb`（DB の実装）、`authz`（主体・Guard・権限表）、`apperr`、`cognito`、`domain`、`graph`（登録と受け入れテスト） |
