@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: gqllite
+          MYSQL_USER: gqllite
+          MYSQL_PASSWORD: gqllite
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: gqllite
+          POSTGRES_PASSWORD: gqllite
+          POSTGRES_DB: gqllite
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U gqllite"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      GQLLITE_TEST_MYSQL_DSN: gqllite:gqllite@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC
+      GQLLITE_TEST_PG_DSN: postgres://gqllite:gqllite@127.0.0.1:5432/gqllite?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: test (memory + MySQL 8.0 + PostgreSQL 16)
+        run: go test -race -count=1 ./...
+
+  playground:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: playground
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: playground/package-lock.json
+      - run: npm ci
+      - name: typecheck + build
+        run: npm run build
+      - name: embedded dist is up to date
+        run: git diff --exit-code -- ../gqllite/playground/dist || (echo "run 'npm run build' in playground/ and commit gqllite/playground/dist" && exit 1)

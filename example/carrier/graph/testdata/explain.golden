@@ -1,0 +1,121 @@
+# Tables
+carriers   -> Carrier  pk=id scope=tenant_id
+drones     -> Drone    pk=id scope=tenant_id
+models     -> Model    pk=code UNSCOPED (機種マスタは全テナント共通の参照データ（メーカー公表値のみ）)
+pilots     -> Pilot    pk=id scope=tenant_id
+
+# Fields
+Query.carrier  [lookup]  -> carriers
+    columns  carriers.id
+    args     id
+Query.drone  [lookup]  -> drones
+    columns  drones.id
+    args     id
+Query.carriers  [list]  -> carriers
+    columns  carriers.created_at
+    filters  status: carriers.status =, statusIn: carriers.status IN, minBattery: carriers.battery_pct >=, nameContains: carriers.name CONTAINS, orderBy=BATTERY_DESC: carriers.battery_pct ORDER, orderBy=NAME: carriers.name ORDER, orderBy=NEWEST: carriers.created_at ORDER, orderBy=OLDEST: carriers.created_at ORDER
+Carrier.id  [column]
+    columns  carriers.id
+Carrier.name  [column]
+    columns  carriers.name
+Carrier.displayName  [computed]
+    columns  carriers.code, carriers.name
+Carrier.status  [column]
+    columns  carriers.status
+Carrier.battery  [column]
+    columns  carriers.battery_pct
+Carrier.canDispatch  [computed]
+    columns  carriers.battery_pct, carriers.status
+Carrier.readiness  [computed]
+    columns  carriers.battery_pct, carriers.mounted_drone_id, carriers.status
+Carrier.estimatedArrival  [batch]
+    columns  carriers.id, carriers.lat, carriers.lng
+    batches  eta.EstimateBatch
+Carrier.distanceKm  [computed]
+    columns  carriers.lat, carriers.lng
+    args     lat, lng
+Carrier.etaTo  [batch]
+    columns  carriers.id
+    batches  eta.EstimateBatch(to)
+    args     lat, lng
+Carrier.createdAt  [column]
+    columns  carriers.created_at
+Carrier.model  [belongsTo]  -> models
+    columns  carriers.model_code
+Carrier.mountedDrone  [belongsTo]  -> drones
+    columns  carriers.mounted_drone_id
+Carrier.drones  [hasMany]  -> drones
+    columns  carriers.id
+    filters  minBattery: drones.battery >=
+Carrier.pilots  [hasMany]  -> pilots
+    columns  carriers.id
+Carrier.internalSecretCode  [column]  role=ADMIN
+    columns  carriers.internal_secret_code
+Carrier.weather  [nested]  -> source:weather.Report
+    columns  carriers.lat, carriers.lng
+    batches  weather.Current
+Drone.id  [column]
+    columns  drones.id
+Drone.name  [column]
+    columns  drones.name
+Drone.battery  [column]
+    columns  drones.battery
+Drone.batteryLevel  [computed]
+    columns  drones.battery
+Drone.createdAt  [column]
+    columns  drones.created_at
+Drone.carrier  [belongsTo]  -> carriers
+    columns  drones.carrier_id
+Model.code  [column]
+    columns  models.code
+Model.name  [column]
+    columns  models.name
+Model.maxPayloadKg  [column]
+    columns  models.max_payload_kg
+Pilot.id  [column]
+    columns  pilots.id
+Pilot.name  [column]
+    columns  pilots.name
+Pilot.license  [column]
+    columns  pilots.license
+Pilot.assignedTo  [oneOf]  -> CARRIER=carriers | DRONE=drones
+    columns  pilots.assigned_id, pilots.assigned_type
+Pilot.licenseStatus  [loadEach]
+    columns  pilots.license
+    loaders  licensing.Status
+Weather.condition  [computed]
+Weather.windKph  [computed]
+Weather.flyable  [computed]
+Weather.alerts  [nested]  -> source:weather.Alert
+WeatherAlert.level  [computed]
+WeatherAlert.message  [computed]
+
+# Column -> public fields
+carriers.battery_pct             Query.carriers (filter), Carrier.battery, Carrier.canDispatch, Carrier.readiness
+carriers.code                    Carrier.displayName
+carriers.created_at              Query.carriers (filter), Carrier.createdAt
+carriers.id                      Carrier.id, Carrier.estimatedArrival, Carrier.etaTo, Carrier.drones, Carrier.pilots
+carriers.internal_secret_code    Carrier.internalSecretCode [ADMIN]
+carriers.lat                     Carrier.estimatedArrival, Carrier.distanceKm, Carrier.weather
+carriers.lng                     Carrier.estimatedArrival, Carrier.distanceKm, Carrier.weather
+carriers.model_code              Carrier.model
+carriers.mounted_drone_id        Carrier.readiness, Carrier.mountedDrone
+carriers.name                    Query.carriers (filter), Carrier.name, Carrier.displayName
+carriers.status                  Query.carriers (filter), Carrier.status, Carrier.canDispatch, Carrier.readiness
+drones.battery                   Carrier.drones (filter), Drone.battery, Drone.batteryLevel
+drones.carrier_id                Drone.carrier
+drones.created_at                Drone.createdAt
+drones.id                        Drone.id
+drones.name                      Drone.name
+models.code                      Model.code
+models.max_payload_kg            Model.maxPayloadKg
+models.name                      Model.name
+pilots.assigned_id               Pilot.assignedTo
+pilots.assigned_type             Pilot.assignedTo
+pilots.id                        Pilot.id
+pilots.license                   Pilot.license, Pilot.licenseStatus
+pilots.name                      Pilot.name
+
+# Warnings
+- table models has no tenant predicate (unscoped): 機種マスタは全テナント共通の参照データ（メーカー公表値のみ）
+- Pilot.licenseStatus uses LoadEach licensing.Status (called once per key; outside the N+1 guarantee)

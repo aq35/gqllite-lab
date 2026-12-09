@@ -1,0 +1,147 @@
+# Carrier サンプルの公開スキーマ（純粋な API 契約）。
+# DB の列名・依存関係・権限はここに書かない（graph/register.go で宣言する）。
+
+scalar DateTime
+
+type Query {
+  "ID でキャリアを 1 件取得する（見つからなければ null）"
+  carrier(id: ID!): Carrier
+  "ID でドローンを 1 件取得する"
+  drone(id: ID!): Drone
+  "キャリアの一覧（既定は新しい順）。絞り込みの引数は省略すると条件を付けない"
+  carriers(
+    first: Int
+    after: String
+    status: CarrierStatus
+    statusIn: [CarrierStatus!]
+    "バッテリー残量（%）の下限"
+    minBattery: Int
+    "名前の部分一致"
+    nameContains: String
+    orderBy: CarrierOrder
+  ): CarrierConnection!
+}
+
+"キャリアの並び順"
+enum CarrierOrder {
+  NEWEST
+  OLDEST
+  NAME
+  BATTERY_DESC
+}
+
+enum CarrierStatus {
+  ACTIVE
+  MAINTENANCE
+  RETIRED
+}
+
+"機体（キャリアとドローンが実装する）"
+interface Machine {
+  id: ID!
+  name: String!
+}
+
+type Carrier implements Machine {
+  id: ID!
+  name: String!
+  "表示名（名前とコード）"
+  displayName: String!
+  status: CarrierStatus!
+  "バッテリー残量（%）"
+  battery: Int!
+  "出動可能か（稼働中かつバッテリー 30% 以上）"
+  canDispatch: Boolean!
+  "出動準備の状況（READY / NEEDS_DRONE / LOW_BATTERY / UNAVAILABLE）"
+  readiness: String!
+  "到着予定時刻。予測できない場合は null"
+  estimatedArrival: DateTime
+  "指定地点までの直線距離（km）"
+  distanceKm(lat: Float!, lng: Float!): Float!
+  "指定地点への到着予定時刻。予測できない場合は null"
+  etaTo(lat: Float!, lng: Float!): DateTime
+  createdAt: DateTime!
+  "機種（全テナント共通のマスタ）"
+  model: Model!
+  "搭載中のドローン"
+  mountedDrone: Drone
+  "所属ドローン（ページング）"
+  drones(first: Int, after: String, minBattery: Int): DroneConnection!
+  "所属パイロット"
+  pilots: [Pilot!]!
+  "管理者だけが読める内部コード"
+  internalSecretCode: String
+  "現在地の天気（天気サービス）。取得できなければ null"
+  weather: Weather
+}
+
+"天気（天気サービスの結果。DB には無い）"
+type Weather {
+  condition: String!
+  windKph: Float!
+  "飛行に適しているか（嵐でなく、風速 30km/h 未満）"
+  flyable: Boolean!
+  alerts: [WeatherAlert!]!
+}
+
+type WeatherAlert {
+  level: String!
+  message: String!
+}
+
+type Drone implements Machine {
+  id: ID!
+  name: String!
+  battery: Int!
+  "バッテリー残量の区分"
+  batteryLevel: String!
+  createdAt: DateTime!
+  carrier: Carrier!
+}
+
+"機種"
+type Model {
+  code: ID!
+  name: String!
+  "最大積載量（kg）"
+  maxPayloadKg: Float!
+}
+
+type Pilot {
+  id: ID!
+  name: String!
+  license: String
+  "免許の状態（照会サービスに 1 件ずつ問い合わせる）。免許が無い・照会できない場合は null"
+  licenseStatus: String
+  "担当している機体（キャリアかドローン）。未割り当てなら null"
+  assignedTo: Machine
+}
+
+type CarrierConnection {
+  edges: [CarrierEdge!]!
+  nodes: [Carrier!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+
+type CarrierEdge {
+  cursor: String!
+  node: Carrier!
+}
+
+type DroneConnection {
+  edges: [DroneEdge!]!
+  nodes: [Drone!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+
+type DroneEdge {
+  cursor: String!
+  node: Drone!
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  endCursor: String
+}

@@ -1,0 +1,80 @@
+# ドローンの読み取り API（DB を持たないサンプル）。値はすべてフリートのサービスから取る。
+
+scalar DateTime
+
+type Query {
+  "ログイン中の主体"
+  viewer: Viewer
+  "機体 1 つ。存在しない・見てはいけない機体は区別せず null"
+  drone(id: ID!): Drone
+  "見てよい機体の一覧（名前順、同名は ID 順）"
+  drones(first: Int, after: String): DroneConnection!
+}
+
+type Viewer {
+  subject: String!
+  tenantId: String!
+  role: String!
+  "Operator の担当機体（無ければ null）"
+  assignedDrone: Drone
+}
+
+type Drone {
+  id: ID!
+  name: String!
+  model: String!
+  "権限 drone.serial:read が必要"
+  serialNumber: String
+  "権限 drone.maintenance:read が必要"
+  maintenanceNote: String
+  "最新のテレメトリ（リクエストの中では、どこに現れても同じ版）"
+  telemetry: Telemetry
+  batteryLevel: BatteryLevel
+  stale: Boolean
+  returnHomeAvailable: Boolean
+  "飛行記録（新しい順、同時刻は ID の降順）"
+  flights(first: Int, after: String): FlightConnection!
+}
+
+enum BatteryLevel { HIGH MEDIUM LOW CRITICAL }
+enum FlightMode { IDLE FLYING RETURNING LANDED }
+
+type Telemetry {
+  "バックエンドがこの版を作った順番と時刻"
+  version: Int!
+  capturedAt: DateTime!
+  "機体が値を観測した時刻。stale はこれで判断する"
+  observedAt: DateTime!
+  "取得した時点で observedAt が古いか"
+  stale: Boolean!
+  batteryPct: Int!
+  mode: FlightMode!
+  latitude: Float!
+  longitude: Float!
+  altitudeM: Float!
+}
+
+type Flight {
+  id: ID!
+  startedAt: DateTime!
+  distanceM: Int!
+  drone: Drone
+}
+
+type DroneConnection {
+  edges: [DroneEdge!]!
+  nodes: [Drone!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+type DroneEdge { cursor: String! node: Drone! }
+
+type FlightConnection {
+  edges: [FlightEdge!]!
+  nodes: [Flight!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+type FlightEdge { cursor: String! node: Flight! }
+
+type PageInfo { hasNextPage: Boolean! endCursor: String }
