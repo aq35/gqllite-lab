@@ -3,6 +3,7 @@ package gqllite_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -142,5 +143,34 @@ func TestValueListLimit(t *testing.T) {
 	res := gqltest.Do(t, eng, nil, `{ v { a } }`, nil)
 	if len(res.Errors) != 1 || res.Errors[0].Code() != gqllite.CodeResponseTooLarge {
 		t.Errorf("%s", res.Raw)
+	}
+}
+
+// 実行中のエラーが Non-Null をたどってルートまで伝播したら data は null（キーは残る）。
+// 検証エラー・入力エラーでは data そのものを返さない（仕様 7.1.2）。エラーは伝播しても 1 件だけ。
+func TestDataNullVersusOmitted(t *testing.T) {
+	r, err := gqllite.NewRegistry(`type Query { must: W! } type W { x: [Int!]! }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := gqllite.BindSource[lists](r, "W")
+	o.Field("x", gqllite.Prop(func(lists) []int64 { return []int64{1, 1 << 40} }))
+	r.Query().Field("must", gqllite.RootValue(func(context.Context, *gqllite.Principal) (lists, error) { return lists{}, nil }))
+	eng, err := gqllite.New(r, nil, gqllite.DevelopmentConfig(), quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := eng.Execute(context.Background(), nil, gqllite.Request{Query: `{ must { x } }`})
+	raw, _ := resp.MarshalJSON()
+	if !strings.HasPrefix(string(raw), `{"data":null,"errors":[`) || len(resp.Errors) != 1 {
+		t.Fatalf("got %s", raw)
+	}
+	if p := fmt.Sprint(resp.Errors[0].Path...); p != "mustx1" {
+		t.Fatalf("path = %v", resp.Errors[0].Path)
+	}
+	resp = eng.Execute(context.Background(), nil, gqllite.Request{Query: `{ must { y } }`})
+	raw, _ = resp.MarshalJSON()
+	if strings.Contains(string(raw), `"data"`) {
+		t.Fatalf("validation error must omit data: %s", raw)
 	}
 }
