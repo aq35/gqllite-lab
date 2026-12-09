@@ -7,9 +7,14 @@
 // 開発用の X-Demo-User: admin / op1（d1 担当）/ op3（d3 担当）/ op0（担当なし）/ admin2（別テナント）/ guest。
 // DRONE_COGNITO_REGION・DRONE_COGNITO_USER_POOL_ID・DRONE_COGNITO_CLIENT_ID を設定すると、
 // Cognito の ID トークン（Authorization: Bearer）で認証する（X-Demo-User は使えなくなる）。
+//
+// 取得元の差し替え（issue #3）: DRONE_MYSQL_DSN または DRONE_PG_DSN を設定すると、メモリの fleet.Service の代わりに
+// DB の fleetdb.Store を使う（公開スキーマ・登録・認可は同じ）。テーブルはアプリが作る（gqllite はマイグレーションを
+// 管理しない）。デモでは DRONE_DB_SEED=1 で fleetdb/schema_*.sql を適用し、固定データを入れ直す。
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"log/slog"
@@ -21,8 +26,14 @@ import (
 	"github.com/aq35/gqllite-lab/example/drone/authz"
 	"github.com/aq35/gqllite-lab/example/drone/cognito"
 	"github.com/aq35/gqllite-lab/example/drone/fleet"
+	"github.com/aq35/gqllite-lab/example/drone/fleetdb"
 	"github.com/aq35/gqllite-lab/example/drone/graph"
 	"github.com/aq35/gqllite-lab/gqllite"
+	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jmoiron/sqlx"
 )
 
 const playgroundQuery = `{
@@ -56,8 +67,11 @@ func run(logger *slog.Logger) error {
 		cfg.PlaygroundQuery = playgroundQuery
 	}
 	// 時計を動かすと stale が変わる（デモでは固定の時刻を使う）
-	svc := fleet.Fixture()
-	eng, err := graph.New(svc, cfg, logger)
+	reader, err := openReader(logger)
+	if err != nil {
+		return err
+	}
+	eng, err := graph.New(reader, cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -75,6 +89,37 @@ func run(logger *slog.Logger) error {
 	srv := &http.Server{Addr: addr, Handler: withRequestID(h), ReadHeaderTimeout: 5 * time.Second}
 	logger.Info("listening", "addr", addr)
 	return srv.ListenAndServe()
+}
+
+// openReader は設定に応じてメモリか DB の実装を返す。
+func openReader(logger *slog.Logger) (fleet.Reader, error) {
+	fixture := fleet.Fixture()
+	driver, dsn, dialect, ddl := "", "", sqlrepo.MySQL, ""
+	if d := os.Getenv("DRONE_MYSQL_DSN"); d != "" {
+		driver, dsn, dialect, ddl = "mysql", d, sqlrepo.MySQL, fleetdb.MySQLSchema
+	} else if d := os.Getenv("DRONE_PG_DSN"); d != "" {
+		driver, dsn, dialect, ddl = "pgx", d, sqlrepo.Postgres, fleetdb.PostgresSchema
+	}
+	if driver == "" {
+		logger.Info("fleet source", "impl", "memory")
+		return fixture, nil
+	}
+	db, err := sqlx.Open(driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	store := fleetdb.New(db, dialect, fixture.Now)
+	if os.Getenv("DRONE_DB_SEED") == "1" {
+		if err := fleetdb.ApplySchema(ctx, db, ddl); err != nil {
+			return nil, err
+		}
+		if err := store.Load(ctx, fixture.Dump()); err != nil {
+			return nil, err
+		}
+	}
+	logger.Info("fleet source", "impl", driver) // DSN はログに出さない
+	return store, nil
 }
 
 func demoAuth(r *http.Request) (*gqllite.Principal, error) {

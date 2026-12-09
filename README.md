@@ -57,6 +57,15 @@ v0.4（issue #2）で加えたもの。DB を持たないサービスからの�
 | エラーの変換 | `eng.SetErrorMapper(func(ctx context.Context, err error) *gqllite.Error {...})`（コード・パラメータ・request_id。原因は出さない） |
 | アプリの主体 | `Principal.Data`、`jwtauth.Config.Claims`（Cognito の例: `example/drone/cognito`） |
 
+issue #3 で加えたもの（`docs/design.md` §21、`docs/change-scenarios.md`）。
+
+| 機能 | 例 |
+|---|---|
+| 取得元の差し替え | `graph.Register(r, reader)` の `reader` をメモリ（`fleet.Service`）か DB（`fleetdb.Store`）にする。公開スキーマ・登録・認可は同じ |
+| 部分取得 | `gqllite.SourceParts("serial", "maintenance")` と `gqllite.Part("serial", fn)`。取得元は `req.Fields` を見て、取った部分を `Fetched` で返す |
+| 版を固定した詳細 | `Batch` のキーに版を入れる（`fleet.VersionKey`）。取れない版は null と `VERSION_UNAVAILABLE` |
+| 契約テスト | `gqltest.SourceContract{...}.Run(t)`（能力ごとに選ぶ。期待値は仕様から書く） |
+
 公開フィールドに必要な列（計算の入力を含む）だけを `SELECT` し、同じ条件の取得はエイリアスや位置をまたいでまとめる。
 I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1 にならない）。
 
@@ -69,11 +78,11 @@ I/O は「階層 × 段」ごとに 1 回ずつで、行数によらない（N+1
 | `playground/` | Vue 製 Playground のソース。ビルド結果は `gqllite/playground/dist` に入り、`go:embed` で同梱される |
 | `gqllite/scope` | テナントスコープの型。有効なスコープが無いと SQL を組み立てられない |
 | `gqllite/sqlrepo` | MySQL 8.0・PostgreSQL 向けの取得層（sqlx。方言は実行前に書き換える）。GraphQL を知らない。0 件の IN を発行しない、500 件ごとに分割、`ROW_NUMBER()` による親ごとのページング、Keyset カーソル。テスト用の `Memory` も同じ意味で動く |
-| `gqllite/gqltest` | テスト補助: I/O の記録（`Record`）、`CheckIsolation`、`BatchContract` |
+| `gqllite/gqltest` | テスト補助: I/O の記録（`Record`）、`CheckIsolation`、`BatchContract`、`SourceContract` |
 | `gqllite/otelgqllite` | OpenTelemetry のトレース（本体は OpenTelemetry に依存しない） |
 | `gqllite/jwtauth` | JWT（HMAC・RSA・ECDSA・JWKS）を検証する `Authenticator` |
 | `example/carrier` | サンプル: 公開スキーマ、`domain`（純粋関数・標準ライブラリのみ）、`eta`・`licensing`・`weather`（外部サービス）、`graph`（登録＝唯一の接着層）、`db`（DDL とシード） |
-| `example/drone` | DB を持たないサンプル: `fleet`（メモリ上のサービス）、`authz`（主体・Guard・権限表）、`apperr`、`cognito`、`domain`、`graph`（登録と受け入れテスト） |
+| `example/drone` | サービス由来のサンプル: `fleet`（ポート `Reader` とメモリの実装）、`fleetdb`（DB の実装）、`authz`（主体・Guard・権限表）、`apperr`、`cognito`、`domain`、`graph`（登録と受け入れテスト） |
 | `cmd/server` | サンプルサーバー（Carrier） |
 | `cmd/droneserver` | DB 不要のドローン読み取り API（`X-Demo-User: admin` / `op1` などで試せる） |
 
@@ -86,6 +95,7 @@ GQLLITE_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/gqllite?parseTime=true&loc=UTC'
 ```
 
 DB なしのドローンのサンプルは `go run ./cmd/droneserver`（:8081）。`-H 'X-Demo-User: op1'` で担当機体だけが見える。
+`DRONE_PG_DSN='postgres://...' DRONE_DB_SEED=1 go run ./cmd/droneserver`（または `DRONE_MYSQL_DSN`）で同じ API を DB の実装で動かす（`DRONE_DB_SEED=1` はテーブルを作り直して固定データを入れる。デモ用）。
 
 PostgreSQL なら `psql gqllite -f example/carrier/db/schema_postgres.sql -f example/carrier/db/seed.sql` で作り、`GQLLITE_PG_DSN='postgres://user:pass@127.0.0.1:5432/gqllite?sslmode=disable'` を渡す。
 

@@ -1357,3 +1357,93 @@ I/O の回数（`drones(first: 100) { nodes { telemetry flights(first: 2) { node
 | S2 | `SourceGroups` は階層ごとに数える近似 | 同じ階層で同じ取得元を別のページ条件で呼ぶと 1 と数える。厳密には `SourceCount` と FetchEvent の `Keys` を見る |
 | S3 | Policy の判定はリクエストの間に変わらない前提 | 担当の変更はリクエストの境目でだけ反映される |
 | S4 | Mutation・Subscription・Federation、機体の制御、キャッシュ | 対象外（issue #2 の範囲外） |
+
+## 21. 取得元の差し替え・部分取得・版を固定した詳細（issue #3）
+
+§20 の取得元を、実装（メモリ・DB・外部 API）を差し替えられるものにする。公開スキーマ・純粋関数（`domain`）・認可（`authz`）・登録（`graph/register.go`）は 1 つのまま、取得元の実装だけを替える。
+
+### 21.1 差し替えの境界
+
+```
+schema.graphqls ─ graph.Register(r, fleet.Reader) ─ domain（純粋関数）・authz（Guard）
+                              │
+                   fleet.Reader（アプリのポート。GraphQL を知らない）
+                     ├─ fleet.Service（メモリ）
+                     └─ fleetdb.Store（MySQL・PostgreSQL。sqlx）
+```
+
+- ポート（`fleet.Reader`）は取得元の言葉で書く: テナント・キー・`Visibility`（認可の結果）・`first`／`after`・`wantTotal`・部分（`parts`）。GraphQL の AST・フィールド名は渡さない
+- gqllite はマイグレーションを管理しない。DDL（`fleetdb/schema_*.sql`）とその適用はアプリの責務。サンプルの `ApplySchema` はテストとデモ用
+- 実行できる例: `go run ./cmd/droneserver`（メモリ）、`DRONE_PG_DSN=... DRONE_DB_SEED=1 go run ./cmd/droneserver`（DB。`DRONE_MYSQL_DSN` も可）
+
+### 21.2 部分取得（`Part`・`SourceParts`・`Fields`・`Fetched`）
+
+```go
+items := gqllite.NewItemSource(r, "fleet.GetDrones", fn, gqllite.SourceParts("serial", "maintenance"))
+d.Field("serialNumber", gqllite.Part("serial", func(x fleet.Drone) string { return x.SerialNumber }))
+// fn の中: req.Fields = 選択に必要な部分（並べ替え済みの和集合）。BatchResult.Fetched / Page.Fetched = 実際に取った部分（nil は全部）
+```
+
+| 状態 | 意味 | GraphQL での見え方 |
+|---|---|---|
+| 未取得（unfetched） | その部分を要求していない／取得元が取らなかった | 読もうとしたら内部エラー（`part "x" was not fetched`）。値をゼロ値で埋めない |
+| 見つからない（missing） | キーが結果に無い（存在しない・見えない） | null（エラーなし） |
+| 失敗（failed） | `BatchResult.Errors` のキー、`Page.Err` | そのフィールドだけ null とエラー |
+| ゼロ値 | 取った結果が空文字・0 | そのまま値 |
+
+- **まとめ方**: 同じ階層・同じ取得元・同じ条件の要求は、選んだ部分の和集合で 1 回にまとめる。境界（テナント・主体・引数・ページ条件）が違えば混ぜない（§20.3 のまとめ方のまま。部分はキーに入れず和集合にする）
+- **再利用**: リクエスト内の再利用（§20.6）は、覚えている結果の部分が今回の要求を含むときだけ使う（`covers`）。足りなければ取り直し、取り直した結果で覚え直す。部分の足りない結果を「取得済み」として渡すことはない
+- **全部しか取れない取得元**: `SourceParts` を宣言しない（または `Fetched` を nil で返す）と、常に全部を取ったものとして扱う。`Part` は動く
+- **起動時の検査**: `Part` の名前が取得元の `SourceParts` に無ければ起動しない
+- **要求する部分が減っても I/O は減るとは限らない**: メモリの実装は全部を返す（`Fetched` は nil）。DB の実装は列が減るだけで、往復の回数と行数は変わらない。外部 API が全体しか返さないなら何も減らない。部分取得は「大きな列・高価な結合を避ける」ための手段で、回数を減らす手段ではない（回数は §20.3 のまとめ方で決まる）
+
+### 21.3 小さな状態と大きな詳細（版を固定した取得）
+
+- 小さな状態（スナップショット: 版・時刻・バッテリー・モード）はリクエストの中で 1 回だけ取り、すべての位置で同じ版を使う（§20.6）
+- 大きな詳細（`Telemetry.diagnostics`）は**選ばれたときだけ**、スナップショットの**版を指定して**取る（`Batch` のキーは `VersionKey{DroneID, Version}`）。最新の詳細で置き換えない
+- 指定した版が取れない（保持数 `fleet.KeepVersions` を過ぎて消えた）ときは null と `VERSION_UNAVAILABLE`。黙って最新を返さない
+- 飛行記録（`Flight`）は独立した履歴で、それぞれが自分の観測時刻（`startedAt`）を持つ。スナップショットの版には固定しない
+
+### 21.4 保存先による違い（メモリ・DB）
+
+公開の結果（認可・並び順・ページング・null・エラー）は一致させる（`TestSwapMemoryAndDB`・`TestSourceContract`）。そのうえで、次は実装によって違う。
+
+| 項目 | メモリ（`fleet.Service`） | DB（`fleetdb.Store`） | 一致させる方法 |
+|---|---|---|---|
+| 文字列の並び | Go のバイト順 | MySQL `utf8mb4_bin`、PostgreSQL `COLLATE "C"` | 列の照合順序をバイト順にそろえる。言語の照合順序を使うと並びとカーソルがずれる |
+| 時刻の精度 | ナノ秒 | マイクロ秒（`DATETIME(6)`・`TIMESTAMP(6)`） | 固定データは秒単位。カーソルは UTC で作る |
+| 一貫性 | ロックの中で読む | 1 つの文の中で読む（スナップショットは `MAX(version)` の副問い合わせ） | 版がそろう範囲は「1 回の呼び出しのキー」（§20.6 の保証と同じ） |
+| ページング | 並べ替えて切り出す | Keyset（`name > ? OR (name = ? AND id > ?)`）と `LIMIT first+1`、親ごとは `ROW_NUMBER()` | 同じ並びと同じカーソルの形式（`fleet.ParseDroneCursor` を共用） |
+| 件数 | 絞り込んだ後の長さ | `COUNT(*)`（同じ条件） | 契約テストで件数と一覧の一致を確かめる |
+| 部分取得 | 全部を返す（`Fetched` は nil） | 選んだ列だけを読む（`Fetched` に部分） | `Fetched` で正直に返す |
+| エラー | アプリのエラー | DB のエラーは内部エラーに包む（DSN・SQL を出さない） | ErrorMapper（§20.8） |
+| 失敗の注入 | `FailSnapshot` など（テスト用） | なし | 契約テストは能力で選ぶ（DB では部分的な失敗の確認を行わない） |
+
+### 21.5 契約テスト（`gqltest.SourceContract`）
+
+実装に依存しない確認を、宣言した能力ごとに実行する（`List`・`Item`・`Anonymous`・`Split`・`Cancel`・`PartialFailure`・`Parts`・`Snapshot`）。サンプルはメモリ・MySQL・PostgreSQL の 3 つに同じ契約と**仕様から書いた期待値**を適用する（`example/drone/graph/contract_test.go`）。
+
+| 確認 | 内容 |
+|---|---|
+| テナント・担当・主体 | 別テナントの機体、担当外、担当が別テナント、担当が存在しない、権限なし、アプリの主体なし、識別子が空、匿名 |
+| キー | 存在しないキー、同じキーの重複（1 回・1 キー）、分割（100 キー・上限 50 → 2 回） |
+| ページ | 大きさ 1・2・3・全件・全件 + 1 で同じ並び（同名のタイを含む）、最後のカーソルの後ろは空、`first: 0`、件数は認可と一致 |
+| エイリアス | 同じ条件は共有（1 回）、違う条件は共有しない（2 回） |
+| 失敗 | キーごとの部分的な失敗（他のキーは値を持つ）、キャンセル |
+| 部分取得 | 選択から伝わる部分（エイリアスをまたいだ和集合を含む） |
+| スナップショット | 取得の途中の更新で版が混ざらない、次のリクエストは新しい版、詳細は版に固定、取れない版はエラー |
+
+契約テストは、識別子が空の主体（Admin のロールを持つ）にすべての機体が見えていた欠陥を見つけた。`PrincipalOf` は識別子・テナントが空、または認証の結果と食い違うアプリの主体を拒否する。
+
+### 21.6 受け入れ条件との対応
+
+| 条件 | テスト・場所 |
+|---|---|
+| メモリ・DB の実行できる例 | `cmd/droneserver`（`DRONE_MYSQL_DSN`／`DRONE_PG_DSN`） |
+| 2 実装の公開結果の一致 | `TestSwapMemoryAndDB` |
+| 複数の入力から作るフィールド | `Drone.statusLabel`（`Derive2`、`domain.StatusLabel`）、`TestStatusLabel` |
+| 部分取得（要求・まとめ・再利用・未取得の扱い・全部しか取れない取得元） | `gqllite` の `TestParts*`、`TestDronePartsReachTheSource`、契約テストの `parts` |
+| 版を固定した詳細・取れない版・選んだときだけ取る | `detail_test.go`、契約テストの `snapshot` |
+| 1 つだけ選んだときと全部選んだときの一致 | `TestIsolation`、`TestIsolationOnBothSources`（メモリ・DB） |
+| 契約テスト（能力で選ぶ、2 実装以上） | `TestSourceContract` |
+| 変更シナリオのコスト | `docs/change-scenarios.md` |
