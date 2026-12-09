@@ -20,7 +20,7 @@ const (
 	NotSupported      Kind = "NOT_SUPPORTED"
 	// VersionUnavailable は指定した版の詳細を取得できない（最新の値で置き換えない）
 	VersionUnavailable Kind = "VERSION_UNAVAILABLE"
-	Internal          Kind = "INTERNAL"
+	Internal           Kind = "INTERNAL"
 )
 
 // Error はアプリのエラー。Message と Params はクライアントに見せてよい。Cause は見せない。

@@ -38,7 +38,11 @@ func PrincipalOf(p *gqllite.Principal) (authz.Principal, bool) {
 		return authz.Principal{}, false
 	}
 	ap, ok := p.Data.(authz.Principal)
-	return ap, ok
+	// 識別子・テナントが空、または認証の結果（p）と食い違う主体は、ロールに関わらず無いものとして扱う（契約テストで発見）
+	if !ok || ap.Subject == "" || ap.TenantID == "" || ap.Subject != p.Subject || ap.TenantID != p.TenantID {
+		return authz.Principal{}, false
+	}
+	return ap, true
 }
 
 // DronePolicy は「見てよい機体」を Guard に委譲して決める。

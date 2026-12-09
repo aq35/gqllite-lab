@@ -39,6 +39,15 @@ type Store struct {
 	calls map[string]int
 	keys  map[string]int
 	cols  map[string][]string // メソッド → 最後に SELECT した台帳の列（部分取得の確認用）
+
+	afterSnapshots func() // スナップショットを読んだ直後に呼ばれる（SetAfterSnapshots）
+}
+
+// SetAfterSnapshots は、スナップショットを読んだ直後に呼ぶ関数を設定する（テストで「取得の途中で更新が入る」状況を作る）。
+func (s *Store) SetAfterSnapshots(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.afterSnapshots = f
 }
 
 var _ fleet.Reader = (*Store)(nil)
@@ -260,6 +269,12 @@ WHERE tenant_id = ? AND drone_id IN (%s)
 		out[fleet.DroneID(r.DroneID)] = fleet.Snapshot{DroneID: fleet.DroneID(r.DroneID), Version: r.Version, CapturedAt: r.CapturedAt.UTC(),
 			ObservedAt: r.ObservedAt.UTC(), BatteryPct: r.BatteryPct, Mode: r.Mode, Lat: r.Lat, Lng: r.Lng, AltitudeM: r.AltitudeM}
 	}
+	s.mu.Lock()
+	after := s.afterSnapshots
+	s.mu.Unlock()
+	if after != nil {
+		after()
+	}
 	return out, nil, nil
 }
 
@@ -479,6 +494,12 @@ func insertDiag(exec func(string, ...any) error, tenant string, x fleet.Diagnost
 	codes, _ := json.Marshal(x.ErrorCodes)
 	return exec("INSERT INTO fleet_diagnostics (tenant_id, drone_id, version, motor_temps_c, error_codes) VALUES (?, ?, ?, ?, ?)",
 		tenant, string(x.DroneID), x.Version, string(temps), string(codes))
+}
+
+// DropDiagnostics は版 version の詳細を消す（版が取得できない状況のテスト用）。
+func (s *Store) DropDiagnostics(ctx context.Context, tenant string, id fleet.DroneID, version int64) error {
+	_, err := s.db.ExecContext(ctx, s.q("DELETE FROM fleet_diagnostics WHERE tenant_id = ? AND drone_id = ? AND version = ?"), tenant, string(id), version)
+	return err
 }
 
 // PutSnapshot は新しい版を書き、その版の詳細を作り、fleet.KeepVersions より古い版の詳細を消す（fleet.Service.PutSnapshot と同じ）。
