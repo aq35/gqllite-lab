@@ -399,9 +399,10 @@ type result struct {
 type rowData struct {
 	raw    map[string]any
 	vals   map[*node]result
-	self   any    // BindSource のオブジェクトの値
-	dead   bool   // すべての位置で null になると確定した（子は取得しない）
-	cursor string // 取得元の一覧の行のカーソル（SQL の行は並び順の列から作る）
+	self   any             // BindSource のオブジェクトの値
+	parts  map[string]bool // 取得元の行: 取得済みの部分（nil は全部）
+	dead   bool            // すべての位置で null になると確定した（子は取得しない）
+	cursor string          // 取得元の一覧の行のカーソル（SQL の行は並び順の列から作る）
 }
 
 // setState は objectSet 1 つ分の取得結果。
@@ -952,6 +953,10 @@ func (st *execState) evalPure(n *node, r *rowData) (res result) {
 		}
 		return result{v: r.self}
 	case nDerive:
+		if n.part != "" && r.parts != nil && !r.parts[n.part] {
+			// 取得していない部分をゼロ値で読まない
+			return result{err: &internalError{code: CodeInternal, err: fmt.Errorf("%s: part %q was not fetched by the source (it returned only %v)", n, n.part, sortedKeys(r.parts))}}
+		}
 		args := make([]any, len(n.inputs))
 		for i, in := range n.inputs {
 			ir := r.vals[in]

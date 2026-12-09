@@ -786,6 +786,7 @@ func (r *Registry) validate() error {
 			}
 		}
 	}
+	r.checkParts(add)
 	return errors.Join(errs...)
 }
 
@@ -1138,4 +1139,56 @@ func (r *Registry) compatible(t *ast.Type, rt reflect.Type) error {
 		return fmt.Errorf("Go type %s cannot be returned as %s", rt, name)
 	}
 	return nil
+}
+
+// checkParts は Part の名前が、その型の値を返すすべての取得元の SourceParts に宣言されていることを検証する。
+func (r *Registry) checkParts(add func(string, ...any)) {
+	for _, od := range r.objects {
+		if od.goType == nil {
+			continue
+		}
+		used := map[string]string{} // 部分 → フィールド
+		seen := map[*node]bool{}
+		var walk func(field string, n *node)
+		walk = func(field string, n *node) {
+			if n == nil || seen[n] {
+				return
+			}
+			seen[n] = true
+			if n.part != "" && n.owner == od.goType {
+				used[n.part] = field
+			}
+			for _, in := range n.inputs {
+				walk(field, in)
+			}
+		}
+		for _, name := range od.order {
+			f := od.fields[name]
+			walk(od.gqlName+"."+name, f.value)
+			if f.rel != nil {
+				walk(od.gqlName+"."+name, f.rel.parentKey)
+			}
+		}
+		if len(used) == 0 {
+			continue
+		}
+		parts := make([]string, 0, len(used))
+		for p := range used {
+			parts = append(parts, p)
+		}
+		sort.Strings(parts)
+		for _, d := range r.sources {
+			if d.goType != od.goType {
+				continue
+			}
+			for _, p := range parts {
+				switch {
+				case d.parts == nil:
+					add("gqllite: %s: Part(%q) is used, but %s declares no parts (use gqllite.SourceParts)", used[p], p, d)
+				case !d.parts[p]:
+					add("gqllite: %s: Part(%q) is not declared by %s (SourceParts)", used[p], p, d)
+				}
+			}
+		}
+	}
 }

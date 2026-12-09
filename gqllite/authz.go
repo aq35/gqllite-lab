@@ -219,8 +219,9 @@ type memoKey struct {
 type memoEntry struct {
 	v       any
 	ok      bool
-	err     error // キーごとのエラー
-	callErr bool  // 呼び出し全体の失敗
+	err     error           // キーごとのエラー
+	callErr bool            // 呼び出し全体の失敗
+	parts   map[string]bool // 取得元: v に含まれる部分（nil は全部）
 }
 
 func isCtxErr(err error) bool {

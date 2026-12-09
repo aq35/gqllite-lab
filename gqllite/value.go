@@ -73,6 +73,8 @@ type node struct {
 
 	constVal any // nConst
 
+	part string // Part: 取得元の語彙での「部分」の名前（その部分を取得した行でだけ読める）
+
 	depth  int  // 起動時に計算: 列=0, 計算=入力の最大, Batch=キー+1
 	hasArg bool // 起動時に計算: 推移的に nArg に依存するか
 }
@@ -350,6 +352,22 @@ func Prop[T, V any](fn func(T) V) Value[T, V] {
 	return Derive1(Self[T](), fn)
 }
 
+// Part は取得元が部分取得できる値の一部（取得元の語彙での名前 part）を読む Prop。
+//
+//	d.Field("serialNumber", gqllite.Part(fleet.PartSerial, func(d fleet.Drone) string { return d.SerialNumber }))
+//
+// 選ばれたフィールド・計算・Batch のキー・リレーションのキーが（推移的に）使う Part の名前の集合が、
+// 取得元の ItemRequest.Fields・PageRequest.Fields に渡る（GraphQL のフィールド名・エイリアスは渡さない）。
+// 取得元は取得した部分を BatchResult.Fetched・Page.Fetched で返す（nil なら全部を取得した）。
+// 取得していない部分を読もうとすると、ゼロ値で計算せずにそのフィールドのエラー（INTERNAL）にする。
+// 取得元は SourceParts で部分の名前を宣言しておく（宣言に無い名前は起動時にエラー）。
+func Part[T, V any](part string, fn func(T) V) Value[T, V] {
+	v := Derive1(Self[T](), fn)
+	v.valueNode().part = part
+	v.valueNode().name = typeOf[T]().Name() + "." + part
+	return v
+}
+
 // ---- 計算（純粋関数）----
 
 func derive[T, R any](kind string, inputs []*node, fn func([]any) (any, error)) Value[T, R] {
@@ -544,6 +562,9 @@ type BatchRequest[K comparable] struct {
 type BatchResult[K comparable, V any] struct {
 	Values map[K]V
 	Errors map[K]error
+	// Fetched は ItemSource だけが使う: Values に含まれる部分（Part の名前）。nil なら全部を含む（全量取得）。
+	// 要求された Fields より少なければ、足りない部分を読むフィールドはエラーになる（ゼロ値で計算しない）。
+	Fetched []string
 }
 
 // BatchOption は Batch の設定。

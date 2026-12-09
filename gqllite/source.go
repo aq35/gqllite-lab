@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,7 +34,11 @@ type NoKey struct{}
 
 // ItemRequest は ItemSource の取得関数に渡す要求。
 type ItemRequest[K comparable] struct {
-	Keys      []K          // 重複なし。最大 MaxKeys 件ずつ
+	Keys []K // 重複なし。最大 MaxKeys 件ずつ
+	// Fields は必要な部分（SourceParts で宣言した名前。並べ替え済み）。選ばれたフィールドとその依存（計算・Batch の
+	// キー・リレーションのキー）が使う Part の和集合で、同じ呼び出しを共有する要求をすべて満たす。
+	// 部分取得できない取得元は無視して全部を返してよい（Fetched は nil のまま）。
+	Fields    []string
 	Access    Access       // 取得元に登録した Policy の判定（Restrict していなければ AllowAll）
 	Scope     scope.Tenant // 認証済みのテナント
 	Principal *Principal
@@ -47,11 +52,12 @@ type ItemFunc[K comparable, T any] func(ctx context.Context, req ItemRequest[K])
 
 // PageRequest は ListSource の取得関数に渡す要求。すべての親（Keys）に同じページ条件を適用する。
 type PageRequest[K comparable] struct {
-	Keys      []K    // 親のキー（重複なし。最大 MaxKeys 件ずつ）。ListFrom では [NoKey{}]
-	First     int    // 親ごとに返す最大件数（検証済み: 0 <= First <= MaxFirst）
-	After     string // 取得元が Cursor で返した文字列（"" なら先頭から）。どの親にも同じ値を適用する
-	WantTotal bool   // totalCount が選ばれているときだけ true。false なら Page.Total を数えなくてよい
-	Access    Access // 認可の判定。一覧と件数の両方に、ページングの前に適用すること（§20.4）
+	Keys      []K      // 親のキー（重複なし。最大 MaxKeys 件ずつ）。ListFrom では [NoKey{}]
+	First     int      // 親ごとに返す最大件数（検証済み: 0 <= First <= MaxFirst）
+	After     string   // 取得元が Cursor で返した文字列（"" なら先頭から）。どの親にも同じ値を適用する
+	WantTotal bool     // totalCount が選ばれているときだけ true。false なら Page.Total を数えなくてよい
+	Fields    []string // 必要な部分（ItemRequest.Fields と同じ）
+	Access    Access   // 認可の判定。一覧と件数の両方に、ページングの前に適用すること（§20.4）
 	Scope     scope.Tenant
 	Principal *Principal
 }
@@ -63,6 +69,8 @@ type Page[T any] struct {
 	Total   int  // WantTotal のときの件数（Access と同じ絞り込みを適用した件数）
 	// Err はこの親だけの失敗（部分的な失敗）。その親の Connection だけがエラーになる
 	Err error
+	// Fetched は Items に含まれる部分（BatchResult.Fetched と同じ）。nil なら全部
+	Fetched []string
 }
 
 // PageFunc は ListSource の取得関数。結果の無い親はマップに入れなくてよい（空のページになる）。
@@ -76,6 +84,17 @@ func SourceMaxKeys(n int) SourceOption { return func(d *sourceDef) { d.maxKeys =
 
 // SourceTimeout は 1 回の呼び出しの期限。context を無視する実装を止めることはできない（期限後の結果は捨てる）。
 func SourceTimeout(d time.Duration) SourceOption { return func(s *sourceDef) { s.timeout = d } }
+
+// SourceParts は取得元が部分取得できる部分の名前（取得元の語彙）を宣言する。Part はこの名前だけを使える。
+// 宣言しない取得元は全量取得だけを行う（Part を使うと起動時にエラー）。
+func SourceParts(names ...string) SourceOption {
+	return func(d *sourceDef) {
+		d.parts = map[string]bool{}
+		for _, n := range names {
+			d.parts[n] = true
+		}
+	}
+}
 
 // SourcePageSize は ListSource の first の既定値と上限（Config.MaxPageSize とは小さいほうが有効）。
 func SourcePageSize(defaultFirst, maxFirst int) SourceOption {
@@ -95,6 +114,32 @@ type pageAny struct {
 	hasNext bool
 	total   int
 	err     error
+	fetched map[string]bool // nil なら全部
+}
+
+// partSet は部分の名前の集合にする（nil は「全部」）。
+func partSet(names []string) map[string]bool {
+	if names == nil {
+		return nil
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// covers は取得済みの部分 have が、必要な部分 need をすべて含むか（have が nil なら全部）。
+func covers(have map[string]bool, need []string) bool {
+	if have == nil {
+		return true
+	}
+	for _, n := range need {
+		if !have[n] {
+			return false
+		}
+	}
+	return true
 }
 
 type sourceDef struct {
@@ -105,8 +150,9 @@ type sourceDef struct {
 	keyType reflect.Type // K
 	obj     *objectDef   // 起動時に goType から決める
 
-	item   func(ctx context.Context, keys []any, acc Access, s scope.Tenant, p *Principal) (map[string]any, map[string]error, error)
-	page   func(ctx context.Context, keys []any, first int, after string, total bool, acc Access, s scope.Tenant, p *Principal) (map[string]pageAny, error)
+	item   func(ctx context.Context, keys []any, fields []string, acc Access, s scope.Tenant, p *Principal) (map[string]any, map[string]error, map[string]bool, error)
+	page   func(ctx context.Context, keys []any, fields []string, first int, after string, total bool, acc Access, s scope.Tenant, p *Principal) (map[string]pageAny, error)
+	parts  map[string]bool // SourceParts（nil なら部分取得しない）
 	value  func(ctx context.Context, p *Principal) (any, error)
 	cursor func(any) string
 
@@ -158,10 +204,10 @@ type ItemSource[K comparable, T any] struct{ d *sourceDef }
 // NewItemSource は単件の取得元を登録する。T は BindSource で GraphQL の型に結び付けておく。
 func NewItemSource[K comparable, T any](r *Registry, name string, fn ItemFunc[K, T], opts ...SourceOption) *ItemSource[K, T] {
 	d := newSource(r, name, sourceItem, typeOf[T](), typeOf[K](), opts)
-	d.item = func(ctx context.Context, keys []any, acc Access, s scope.Tenant, p *Principal) (map[string]any, map[string]error, error) {
-		res, err := fn(ctx, ItemRequest[K]{Keys: convertKeys[K](keys), Access: acc, Scope: s, Principal: p})
+	d.item = func(ctx context.Context, keys []any, fields []string, acc Access, s scope.Tenant, p *Principal) (map[string]any, map[string]error, map[string]bool, error) {
+		res, err := fn(ctx, ItemRequest[K]{Keys: convertKeys[K](keys), Fields: fields, Access: acc, Scope: s, Principal: p})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		out := make(map[string]any, len(res.Values))
 		for k, v := range res.Values {
@@ -173,7 +219,7 @@ func NewItemSource[K comparable, T any](r *Registry, name string, fn ItemFunc[K,
 				errs[keyOf(k)] = e
 			}
 		}
-		return out, errs, nil
+		return out, errs, partSet(res.Fetched), nil
 	}
 	return &ItemSource[K, T]{d}
 }
@@ -193,8 +239,8 @@ type ListSource[K comparable, T any] struct{ d *sourceDef }
 func NewListSource[K comparable, T any](r *Registry, name string, fn PageFunc[K, T], cursor func(T) string, opts ...SourceOption) *ListSource[K, T] {
 	d := newSource(r, name, sourceList, typeOf[T](), typeOf[K](), opts)
 	d.cursor = func(v any) string { return cursor(v.(T)) }
-	d.page = func(ctx context.Context, keys []any, first int, after string, total bool, acc Access, s scope.Tenant, p *Principal) (map[string]pageAny, error) {
-		res, err := fn(ctx, PageRequest[K]{Keys: convertKeys[K](keys), First: first, After: after, WantTotal: total, Access: acc, Scope: s, Principal: p})
+	d.page = func(ctx context.Context, keys []any, fields []string, first int, after string, total bool, acc Access, s scope.Tenant, p *Principal) (map[string]pageAny, error) {
+		res, err := fn(ctx, PageRequest[K]{Keys: convertKeys[K](keys), Fields: fields, First: first, After: after, WantTotal: total, Access: acc, Scope: s, Principal: p})
 		if err != nil {
 			return nil, err
 		}
@@ -204,7 +250,7 @@ func NewListSource[K comparable, T any](r *Registry, name string, fn PageFunc[K,
 			for i, it := range pg.Items {
 				items[i] = it
 			}
-			out[keyOf(k)] = pageAny{items: items, hasNext: pg.HasNext, total: pg.Total, err: pg.Err}
+			out[keyOf(k)] = pageAny{items: items, hasNext: pg.HasNext, total: pg.Total, err: pg.Err, fetched: partSet(pg.Fetched)}
 		}
 		return out, nil
 	}
@@ -294,6 +340,21 @@ type sourceGroup struct {
 	pages  map[string]pageAny
 	errs   map[string]error // キーごとの失敗（呼び出しの失敗・Access の違反）
 	listOK bool
+
+	parts     []string // 必要な部分（グループの集合すべての和集合、並べ替え済み）
+	partSeen  map[string]bool
+	itemParts map[string]map[string]bool // 単件: キー → 取得済みの部分（nil は全部）
+}
+
+// setParts は集合が（推移的に）必要とする Part の名前。
+func setParts(s *objectSet) []string {
+	var out []string
+	for n := range s.needed {
+		if n.part != "" {
+			out = append(out, n.part)
+		}
+	}
+	return out
 }
 
 // prepareSources は階層内の取得元の集合をグループにまとめ、呼び出し（キーが多ければ分割）を返す。
@@ -326,11 +387,18 @@ func (st *execState) prepareSources(sets []*objectSet) ([]*sourceGroup, []func()
 		gk := fmt.Sprintf("%d|%s", src.id, s.page.key())
 		g := index[gk]
 		if g == nil {
-			g = &sourceGroup{src: src, page: s.page, seen: map[string]bool{}, errs: map[string]error{}}
+			g = &sourceGroup{src: src, page: s.page, seen: map[string]bool{}, errs: map[string]error{}, partSeen: map[string]bool{}, itemParts: map[string]map[string]bool{}}
 			index[gk] = g
 			groups = append(groups, g)
 		}
 		g.sets = append(g.sets, s)
+		// 同じ呼び出しを共有する集合の必要な部分は和集合にする（少ない部分の結果を、多く要求した集合へ渡さない）
+		for _, p := range setParts(s) {
+			if !g.partSeen[p] {
+				g.partSeen[p] = true
+				g.parts = append(g.parts, p)
+			}
+		}
 		if s.needCount {
 			g.total = true
 		}
@@ -345,16 +413,19 @@ func (st *execState) prepareSources(sets []*objectSet) ([]*sourceGroup, []func()
 
 	for _, g := range groups {
 		g := g
+		sort.Strings(g.parts)
 		g.items, g.pages = map[string]any{}, map[string]pageAny{}
 		var keys []any
 		// 単件は、同じリクエストで取得済みのキーを再利用する（§20.5）
 		for _, k := range g.keys {
 			if g.src.kind == sourceItem {
-				if m, ok := st.memoGet(g.src.id, keyOf(k)); ok {
+				// 取得済みの部分が足りない結果は再利用しない（呼び直す）
+				if m, ok := st.memoGet(g.src.id, keyOf(k)); ok && (m.err != nil || !m.ok || covers(m.parts, g.parts)) {
 					if m.err != nil {
 						g.errs[keyOf(k)] = m.err
 					} else if m.ok {
 						g.items[keyOf(k)] = m.v
+						g.itemParts[keyOf(k)] = m.parts
 					}
 					continue
 				}
@@ -404,6 +475,7 @@ func (st *execState) callSource(g *sourceGroup, keys []any) {
 	start := time.Now()
 	var items map[string]any
 	var itemErrs map[string]error
+	var fetched map[string]bool
 	var pages map[string]pageAny
 	err := aerr
 	if err == nil && !acc.Denied() {
@@ -415,9 +487,9 @@ func (st *execState) callSource(g *sourceGroup, keys []any) {
 				}
 			}()
 			if g.src.kind == sourceItem {
-				items, itemErrs, err = g.src.item(ctx, keys, acc, st.scope, st.principal)
+				items, itemErrs, fetched, err = g.src.item(ctx, keys, g.parts, acc, st.scope, st.principal)
 			} else {
-				pages, err = g.src.page(ctx, keys, g.page.first, strings.TrimPrefix(g.page.afterRaw, "s:"), g.total, acc, st.scope, st.principal)
+				pages, err = g.src.page(ctx, keys, g.parts, g.page.first, strings.TrimPrefix(g.page.afterRaw, "s:"), g.total, acc, st.scope, st.principal)
 			}
 			return err
 		}()
@@ -473,12 +545,14 @@ func (st *execState) callSource(g *sourceGroup, keys []any) {
 			continue
 		}
 		g.items[ks] = v
+		g.itemParts[ks] = fetched
 	}
 	if g.src.kind == sourceItem {
 		for _, k := range keys {
 			ks := keyOf(k)
 			v, ok := g.items[ks]
-			st.memoPutLocked(g.src.id, ks, memoEntry{v: v, ok: ok, err: g.errs[ks]}) // 無いキーも「無い」として覚える
+			// 無いキーも「無い」として覚える。値は取得した部分と一緒に覚える
+			st.memoPutLocked(g.src.id, ks, memoEntry{v: v, ok: ok, err: g.errs[ks], parts: fetched})
 		}
 	}
 	for ks, pg := range pages {
@@ -531,6 +605,7 @@ func (st *execState) distributeSource(g *sourceGroup) {
 				if v, ok := g.items[ks]; ok {
 					r := state.add(nil)
 					r.self = v
+					r.parts = g.itemParts[ks]
 					state.byKey[ks] = r
 				}
 				continue
@@ -543,6 +618,7 @@ func (st *execState) distributeSource(g *sourceGroup) {
 			for _, it := range pg.items {
 				r := state.add(nil)
 				r.self = it
+				r.parts = pg.fetched
 				r.cursor = encodeSourceCursor(s.src, s.src.cursor(it))
 				state.byParent[pk] = append(state.byParent[pk], r)
 			}
