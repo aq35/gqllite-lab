@@ -35,8 +35,10 @@ type Config struct {
 	TrustedDocuments map[string]string // SHA-256（16 進）→ クエリ本文。PersistedTrusted では、これ以外のクエリを拒否する
 
 	// エラー
-	// SummarizeErrors は、同じエラー（コード・メッセージ・位置が同じ）が複数の path で起きたときに 1 件にまとめる。
+	// SummarizeErrors は、同じエラー（コード・メッセージ・位置が同じ）が複数の path で起きたときに 1 件にまとめる（オプトイン）。
 	// 最初の path を path に、ほかを extensions.affectedPaths（最大 MaxAffectedPaths 件）に入れ、件数を extensions.affectedCount に入れる。
+	// 既定（false）は GraphQL 仕様どおり、エラーの位置ごとに 1 件（それぞれの path）を返す。
+	// 有効にすると、標準のクライアントは affectedPaths を読まないため、2 件目以降の位置のエラーを見落とす。
 	SummarizeErrors  bool
 	MaxAffectedPaths int
 	MaxErrors        int // errors の最大件数。超えた分は 1 件の TOO_MANY_ERRORS にまとめる。0 なら無制限
@@ -74,7 +76,6 @@ func DefaultConfig() Config {
 		ASTCacheSize:         1000,
 		PlanCacheSize:        1000,
 		APQCacheSize:         1000,
-		SummarizeErrors:      true,
 		MaxAffectedPaths:     20,
 		MaxErrors:            100,
 		IntrospectionEnabled: false,

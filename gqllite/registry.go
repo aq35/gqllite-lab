@@ -23,6 +23,7 @@ type Registry struct {
 	root    map[string]*rootField
 	rootSeq []string
 	scalars map[string]func(any) (any, error)
+	inputs  map[string]scalarInput
 	errs    []error
 	columns []*node      // validate で集めた、使われているすべての列
 	batches []*batchDef  // validate で集めた、使われているすべての Batch / LoadEach
@@ -43,6 +44,7 @@ func NewRegistry(sdl string) (*Registry, error) {
 		root:    map[string]*rootField{},
 		scalars: map[string]func(any) (any, error){},
 	}
+	ScalarInput(r, "DateTime", parseDateTimeInput)
 	r.scalars["DateTime"] = func(v any) (any, error) {
 		t, ok := v.(time.Time)
 		if !ok {
@@ -513,6 +515,7 @@ func (r *Registry) validate() error {
 	if s.Mutation != nil || s.Subscription != nil {
 		add("gqllite: Mutation/Subscription are not supported (Query only)")
 	}
+	r.checkInputTypes(add)
 
 	// 値の DAG：構築エラー・循環・depth
 	state := map[*node]int{} // 0: 未訪問, 1: 訪問中, 2: 完了
@@ -986,45 +989,6 @@ func (r *Registry) checkListArgs(where string, f *ast.FieldDefinition, l listOpt
 			add("gqllite: %s: argument %s is not bound (use gqllite.Filter or gqllite.SortBy)", where, a.Name)
 		}
 	}
-}
-
-// inputCompatible は引数の GraphQL の型と、Arg の Go の型 rt の対応を検証する。
-func (r *Registry) inputCompatible(t *ast.Type, rt reflect.Type) error {
-	if t.Elem != nil {
-		return fmt.Errorf("list arguments are not supported")
-	}
-	if !t.NonNull {
-		if rt.Kind() != reflect.Pointer {
-			return fmt.Errorf("the argument is nullable, so use a pointer type instead of %s", rt)
-		}
-		rt = rt.Elem()
-	} else if rt.Kind() == reflect.Pointer {
-		return fmt.Errorf("the argument is non-null; use %s instead of %s", rt.Elem(), rt)
-	}
-	k := rt.Kind()
-	ok := false
-	switch t.Name() {
-	case "Int":
-		ok = k >= reflect.Int && k <= reflect.Int64
-	case "Float":
-		ok = k == reflect.Float32 || k == reflect.Float64
-	case "String":
-		ok = k == reflect.String
-	case "ID":
-		ok = k == reflect.String || (k >= reflect.Int && k <= reflect.Int64)
-	case "Boolean":
-		ok = k == reflect.Bool
-	default:
-		if def := r.schema.Types[t.Name()]; def != nil && def.Kind == ast.Enum {
-			ok = k == reflect.String
-			break
-		}
-		return fmt.Errorf("argument type %s is not supported (Int, Float, String, ID, Boolean, enum)", t.Name())
-	}
-	if !ok {
-		return fmt.Errorf("Go type %s cannot receive %s", rt, t.Name())
-	}
-	return nil
 }
 
 // connection は Connection 型の形を検証する。

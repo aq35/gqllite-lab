@@ -319,6 +319,10 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 		resp.Errors = []*Error{NewError(CodeBadUserInput, "%s", err.Error())}
 		return resp
 	}
+	if err := e.reg.coerceVariables(op, vars); err != nil {
+		resp.Errors = []*Error{NewError(CodeBadUserInput, "invalid variable %s", err.Error())}
+		return resp
+	}
 
 	// 4. 計画（深さ・エイリアス・ページサイズ・フィールド認可をここで確定。I/O はまだしない）
 	// 計画は変数と主体（ロール）に依存するので、それらをキーにしてキャッシュする。計画は実行中に変更しない

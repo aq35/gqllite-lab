@@ -725,7 +725,7 @@ func (p *planner) relSource(n *respNode, g *fieldGroup, set *objectSet, rel *rel
 		n.children = children
 		return nil
 	}
-	page, err := p.sourcePage(g, d, g.fields[0].ArgumentMap(p.vars))
+	page, err := p.sourcePage(g, d, p.argsOf(g.fields[0]))
 	if err != nil {
 		return err
 	}

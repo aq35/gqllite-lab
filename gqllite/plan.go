@@ -198,6 +198,15 @@ type planner struct {
 	sets      []*objectSet
 	setIndex  map[setKey]*objectSet
 	clones    map[cloneKey]*node
+	args      map[*ast.Field]map[string]any // 変換済みの引数（coerceOperation）
+}
+
+// argsOf は変換済みの引数を返す。
+func (p *planner) argsOf(f *ast.Field) map[string]any {
+	if a, ok := p.args[f]; ok {
+		return a
+	}
+	return map[string]any{}
 }
 
 // cloneKey は「引数に依存する値」と「引数の値」の組。同じ組なら（エイリアスが違っても）同じ値を共有する。
@@ -214,6 +223,12 @@ func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[
 	for _, perm := range reg.granted(principal) {
 		p.perms[perm] = true
 	}
+	// 引数を変換・検証する。失敗したら I/O の前に要求エラーにする
+	args, aerr := reg.coerceOperation(op, vars)
+	if aerr != nil {
+		return nil, aerr
+	}
+	p.args = args
 	root, err := p.query([]ast.SelectionSet{op.SelectionSet})
 	if err != nil {
 		return nil, err
@@ -416,14 +431,14 @@ func (p *planner) query(sels []ast.SelectionSet) ([]*respNode, *Error) {
 			if !p.cfg.IntrospectionEnabled {
 				return nil, p.errAt(g, NewError(CodeIntrospectionOff, "introspection is disabled"))
 			}
-			n.kind, n.ast, n.args = respIntrospection, g.fields, f0.ArgumentMap(p.vars)
+			n.kind, n.ast, n.args = respIntrospection, g.fields, p.argsOf(f0)
 			continue
 		}
 		if err := p.enter(1, g); err != nil {
 			return nil, err
 		}
 		rf := p.reg.root[f0.Name]
-		args := f0.ArgumentMap(p.vars)
+		args := p.argsOf(f0)
 		if rf.kind == rootSource {
 			if err := p.rootSource(n, g, rf, args); err != nil {
 				return nil, err
@@ -500,9 +515,11 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		if fd.value != nil {
 			v := fd.value
 			if v.hasArg {
-				args := f0.ArgumentMap(p.vars)
-				key, _ := json.Marshal(args)
-				var err error
+				args := p.argsOf(f0)
+				key, err := json.Marshal(args)
+				if err != nil {
+					key = []byte(fmt.Sprintf("%#v", args)) // fmt はマップのキーを並べ替えて出力する
+				}
 				if v, err = p.instantiate(v, args, string(key)); err != nil {
 					return nil, p.errAt(g, NewError(CodeBadUserInput, "%v", err))
 				}
@@ -567,7 +584,7 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 			}
 			n.children = children
 		default:
-			page, err := p.pageArgs(g, rel.list, rel.child, f0.ArgumentMap(p.vars))
+			page, err := p.pageArgs(g, rel.list, rel.child, p.argsOf(f0))
 			if err != nil {
 				return nil, err
 			}
@@ -602,7 +619,11 @@ func (p *planner) instantiate(n *node, args map[string]any, key string) (*node, 
 	c.id = nodeSeq.Add(1)
 	c.hasArg = false
 	if n.kind == nArg {
-		v, err := n.decode(args[n.field])
+		raw, set := args[n.field]
+		if !set {
+			raw = unsetInput
+		}
+		v, err := n.decode(raw)
 		if errors.Is(err, errUnexpectedNull) {
 			return nil, fmt.Errorf("argument %s must not be null", n.field)
 		}

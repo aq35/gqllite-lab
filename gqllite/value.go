@@ -328,7 +328,7 @@ func parseTime(s string) (time.Time, error) {
 func Arg[T, V any](name string) Value[T, V] {
 	n := newNode[T, V](nArg, "$"+name)
 	n.field = name // 引数名
-	n.decode, n.err = decoderFor(n.out)
+	n.decode, n.err = inputDecoderFor(n.out)
 	if n.err != nil {
 		n.err = fmt.Errorf("gqllite: Arg(%q): %w", name, n.err)
 	}
