@@ -67,7 +67,7 @@ func run(logger *slog.Logger) error {
 		cfg = gqllite.DevelopmentConfig()
 		cfg.PlaygroundQuery = playgroundQuery
 	}
-	// Persisted Query: GQLLITE_PERSISTED=apq|trusted、GQLLITE_TRUSTED_DOCUMENTS=許可リストの JSON ファイル
+	// Persisted Query: GQLLITE_PERSISTED=apq|trusted-report|trusted、GQLLITE_TRUSTED_DOCUMENTS=許可リストの JSON ファイル
 	if m := os.Getenv("GQLLITE_PERSISTED"); m != "" {
 		cfg.PersistedQueries = gqllite.PersistedMode(m)
 	}

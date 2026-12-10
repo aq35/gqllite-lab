@@ -1,0 +1,50 @@
+# gqllite と graphql-js に同じスキーマ・同じデータ・同じクエリを与えて結果を比べるための固定のスキーマ。
+# データは conformance_test.go（Go）と compare.mjs（JavaScript）に同じ値で書く。
+
+"""
+適合性の確認用のルート
+"""
+type Query {
+  v: V
+  must: M!
+}
+
+"色"
+enum Color {
+  RED
+  GREEN
+  BLUE @deprecated(reason: "use GREEN")
+}
+
+input In {
+  a: Int = 1
+  b: [String!]
+  c: Color
+}
+
+type V {
+  a: [Int]
+  b: [Int!]
+  c: [Int]!
+  d: [Int!]!
+  nested: [[Int!]]
+  colors: [Color!]
+  emptyList: [Int!]!
+  nullList: [Int]
+  ok: String
+  fail: String
+  old: String @deprecated(reason: "gone")
+  w: W
+  ws: [W!]
+  echo(s: String, n: Int = 5, l: [Int!], e: Color, i: In): String!
+}
+
+type W {
+  x: Int!
+  y: String
+}
+
+type M {
+  ok: String!
+  fail: String!
+}

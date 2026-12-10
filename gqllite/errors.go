@@ -25,7 +25,16 @@ const (
 	CodeNotFound             = "NOT_FOUND"
 	CodeTimeout              = "TIMEOUT"
 	CodeTooManyErrors        = "TOO_MANY_ERRORS"
+	CodeResponseTooLarge     = "RESPONSE_TOO_LARGE"
 	CodeInternal             = "INTERNAL_SERVER_ERROR"
+
+	// HTTP の層のエラー（GraphQL の実行の前に拒否する）
+	CodeBadRequest           = "BAD_REQUEST"
+	CodeBatchingNotSupported = "BATCHING_NOT_SUPPORTED"
+	CodeRequestTooLarge      = "REQUEST_TOO_LARGE"
+	CodeMethodNotAllowed     = "METHOD_NOT_ALLOWED"
+	CodeNotAcceptable        = "NOT_ACCEPTABLE"
+	CodeUnsupportedMediaType = "UNSUPPORTED_MEDIA_TYPE"
 
 	// 内部扱いのコード（本番ではマスクして INTERNAL_SERVER_ERROR になる）
 	CodeUnexpectedNull  = "UNEXPECTED_NULL"
@@ -132,7 +141,7 @@ func (e *Engine) mapError(ctx context.Context, err error) (out error) {
 	}
 	defer func() {
 		if p := recover(); p != nil {
-			e.log.Error("gqllite: error mapper panicked", "panic", fmt.Sprint(p))
+			_ = e.panicked("error mapper", "", p)
 			out = err
 		}
 	}()

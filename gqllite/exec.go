@@ -56,6 +56,17 @@ type Stats struct {
 	PlanCached bool  // 計画をキャッシュから再利用した
 	PrunedRows int   // Non-Null の失敗で null になると確定したため、子を取得しなかった行の数
 	Cost       int64 // 計画から見積もったコスト（Config.MaxCost と比べる値）
+
+	// 追跡（observe.go）
+	OperationHash string
+	Outcome       Outcome
+	QueueWait     time.Duration     // 実行の枠を待った時間
+	MemoHits      int               // リクエスト内の再利用で取得しなかったキーの数（計画の再利用は PlanCached）
+	Access        []AccessDecision  // Policy の判定（判定した順）
+	Denied        []Denial          // フィールド認可で拒否したフィールドと規則
+	Annotations   map[string]string // アプリの注釈（Annotate）
+	// UntrustedDocument は PersistedTrustedReport で、許可リストに無いクエリを受け付けたこと
+	UntrustedDocument bool
 }
 
 // MarshalJSON は仕様どおりの形（data → errors の順）で書き出す。
@@ -109,6 +120,7 @@ type FetchEvent struct {
 	Table   string
 	Scope   string
 	Columns []string
+	Fields  []string // "source": 取得元に要求した部分（ItemRequest.Fields・PageRequest.Fields）
 	InCol   string
 	Keys    []any
 	Rows    int
@@ -136,8 +148,12 @@ type BatchEvent struct {
 // RequestInfo はリクエストの始まりに分かること。
 type RequestInfo struct {
 	OperationName string
-	Query         string // Persisted Query のハッシュだけのリクエストでは空
+	Query         string // Persisted Query のハッシュだけのリクエストでは空。テレメトリには出さず OperationHash を使う
 	PersistedHash string
+	// OperationHash はクエリ本文の SHA-256（本文が無ければ Persisted Query のハッシュ）
+	OperationHash string
+	RequestID     string // ctx の WithRequestID（Handler が検証して入れる）
+	TraceID       string // ctx の WithTraceID（検証済みの traceparent）
 	Principal     *Principal
 }
 
@@ -217,6 +233,7 @@ type Engine struct {
 	apq    *lru[string] // APQ で登録されたクエリ（ハッシュ → 本文）
 	hooks  Hooks
 	errMap ErrorMapper
+	admit  *admission
 }
 
 // New は Registry を検証して Engine を作る。登録とスキーマの不整合はここですべてまとめて報告する。
@@ -246,7 +263,7 @@ func New(reg *Registry, store sqlrepo.Store, cfg Config, logger *slog.Logger) (*
 	if cfg.DebugEnabled {
 		logger.Warn("gqllite: debug output is enabled (SQL and internal errors are returned to permitted requests)", "debug_role", cfg.DebugRole)
 	}
-	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newLRU[docEntry](cfg.ASTCacheSize), plans: newLRU[*queryPlan](cfg.PlanCacheSize), apq: newLRU[string](cfg.APQCacheSize)}, nil
+	return &Engine{reg: reg, store: store, cfg: cfg, log: logger, cache: newLRU[docEntry](cfg.ASTCacheSize), plans: newLRU[*queryPlan](cfg.PlanCacheSize), apq: newLRU[string](cfg.APQCacheSize), admit: newAdmission(cfg)}, nil
 }
 
 // SetHooks は観測用フックを設定する。リクエストを処理し始める前に呼ぶこと。
@@ -273,17 +290,39 @@ type ExecOptions struct {
 // ExecuteWith は Execute にオプションを付けたもの。
 func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Request, opts ExecOptions) *Response {
 	resp := &Response{}
+	phash, _ := persistedHash(req.Extensions)
+	resp.Stats.OperationHash = OperationHash(req.Query)
+	if resp.Stats.OperationHash == "" {
+		resp.Stats.OperationHash = phash
+	}
 	if h := e.hooks.OnRequest; h != nil {
-		hash, _ := persistedHash(req.Extensions)
 		var done func(*Response)
-		ctx, done = h(ctx, RequestInfo{OperationName: req.OperationName, Query: req.Query, PersistedHash: hash, Principal: principal})
+		ctx, done = h(ctx, RequestInfo{OperationName: req.OperationName, Query: req.Query, PersistedHash: phash, OperationHash: resp.Stats.OperationHash,
+			RequestID: RequestIDFrom(ctx), TraceID: TraceIDFrom(ctx), Principal: principal})
 		if done != nil {
 			defer func() { done(resp) }()
 		}
 	}
+	ann := &annotations{m: map[string]string{}}
+	ctx = context.WithValue(ctx, ctxAnnotations, ann)
+	defer func() {
+		resp.Stats.Annotations = ann.snapshot()
+		resp.Stats.Outcome = Classify(resp)
+	}()
+
+	// 実行の枠（admission.go）。パースより前に取る（パースと検証も CPU を使う）
+	waitStart := time.Now()
+	release, reason := e.admit.acquire(ctx, principal)
+	resp.Stats.QueueWait = time.Since(waitStart)
+	if release == nil {
+		resp.Errors = []*Error{overloaded(reason)}
+		return resp
+	}
+	defer release()
 	var dbg *debugCollector
 	if opts.Debug && e.cfg.DebugEnabled && (e.cfg.DebugRole == "" || principal.HasRole(e.cfg.DebugRole)) {
 		dbg = newDebugCollector()
+		dbg.binds = e.cfg.DebugBindValues
 		resp.Debug = dbg.out
 		ctx = sqlrepo.WithTrace(ctx, dbg.sql)
 		defer dbg.finish(resp)
@@ -296,6 +335,10 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 		return resp
 	}
 	req.Query = query
+	if e.cfg.PersistedQueries == PersistedTrustedReport {
+		_, trusted := e.cfg.TrustedDocuments[QueryHash(query)]
+		resp.Stats.UntrustedDocument = !trusted
+	}
 
 	// 1. パースと検証（結果はクエリ文字列単位でキャッシュ）
 	doc, gerrs, hit := e.load(req.Query)
@@ -319,6 +362,10 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 		resp.Errors = []*Error{NewError(CodeBadUserInput, "%s", err.Error())}
 		return resp
 	}
+	if err := e.reg.coerceVariables(op, vars); err != nil {
+		resp.Errors = []*Error{NewError(CodeBadUserInput, "invalid variable %s", err.Error())}
+		return resp
+	}
 
 	// 4. 計画（深さ・エイリアス・ページサイズ・フィールド認可をここで確定。I/O はまだしない）
 	// 計画は変数と主体（ロール）に依存するので、それらをキーにしてキャッシュする。計画は実行中に変更しない
@@ -339,6 +386,7 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 	dbg.plan(plan)
 	resp.Stats.Depth, resp.Stats.Aliases, resp.Stats.Levels = plan.depth, plan.aliases, len(plan.levels)
 	resp.Stats.Cost = plan.cost
+	resp.Stats.Denied = plan.denials
 
 	// 5. 実行（階層 × 段）
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.QueryTimeout)
@@ -364,6 +412,8 @@ func (e *Engine) ExecuteWith(ctx context.Context, principal *Principal, req Requ
 	resp.Errors = a.errs
 	resp.Stats.Fetches, resp.Stats.BatchCalls = int(st.fetches.Load()), int(st.batchCalls.Load())
 	resp.Stats.PrunedRows = st.pruned
+	resp.Stats.MemoHits = int(st.memoHits.Load())
+	resp.Stats.Access = st.decisions
 	return resp
 }
 
@@ -395,9 +445,10 @@ type result struct {
 type rowData struct {
 	raw    map[string]any
 	vals   map[*node]result
-	self   any    // BindSource のオブジェクトの値
-	dead   bool   // すべての位置で null になると確定した（子は取得しない）
-	cursor string // 取得元の一覧の行のカーソル（SQL の行は並び順の列から作る）
+	self   any             // BindSource のオブジェクトの値
+	parts  map[string]bool // 取得元の行: 取得済みの部分（nil は全部）
+	dead   bool            // すべての位置で null になると確定した（子は取得しない）
+	cursor string          // 取得元の一覧の行のカーソル（SQL の行は並び順の列から作る）
 }
 
 // setState は objectSet 1 つ分の取得結果。
@@ -431,7 +482,9 @@ type execState struct {
 
 	fetches    atomic.Int64
 	batchCalls atomic.Int64
-	level      int // 実行中の階層（1 始まり。階層の切り替えは逐次なので並行に読んでよい）
+	memoHits   atomic.Int64
+	decisions  []AccessDecision // accMu で守る
+	level      int              // 実行中の階層（1 始まり。階層の切り替えは逐次なので並行に読んでよい）
 	dbg        *debugCollector
 	pruned     int
 
@@ -948,6 +1001,10 @@ func (st *execState) evalPure(n *node, r *rowData) (res result) {
 		}
 		return result{v: r.self}
 	case nDerive:
+		if n.part != "" && r.parts != nil && !r.parts[n.part] {
+			// 取得していない部分をゼロ値で読まない
+			return result{err: &internalError{code: CodeInternal, err: fmt.Errorf("%s: part %q was not fetched by the source (it returned only %v)", n, n.part, sortedKeys(r.parts))}}
+		}
 		args := make([]any, len(n.inputs))
 		for i, in := range n.inputs {
 			ir := r.vals[in]
@@ -958,8 +1015,7 @@ func (st *execState) evalPure(n *node, r *rowData) (res result) {
 		}
 		defer func() {
 			if p := recover(); p != nil {
-				st.e.log.Error("gqllite: derive panicked", "value", n.String(), "panic", fmt.Sprint(p))
-				res = result{err: &internalError{code: CodeInternal, err: fmt.Errorf("%s panicked: %v", n, p)}}
+				res = result{err: st.e.panicked("derive", n.String(), p)}
 			}
 		}()
 		v, err := n.fn(args)
@@ -1030,6 +1086,7 @@ func (st *execState) runBatches(level []*objectSet, d int) {
 		var keys []any
 		for _, k := range g.keys {
 			if m, ok := st.memoGet(g.def.id, keyOf(k)); ok {
+				st.memoHits.Add(1)
 				switch {
 				case m.callErr:
 					g.callErr[k] = m.err
@@ -1077,10 +1134,14 @@ func (st *execState) callBatch(g *batchGroup, keys []any) {
 	st.batchCalls.Add(1)
 	start := time.Now()
 	vals, errs, err := func() (vals map[any]any, errs map[any]error, err error) {
+		leave, err := g.def.limit.enter(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer leave()
 		defer func() {
 			if p := recover(); p != nil {
-				st.e.log.Error("gqllite: batch panicked", "batch", g.def.name, "panic", fmt.Sprint(p))
-				err = &internalError{code: CodeInternal, err: fmt.Errorf("batch %s panicked: %v", g.def.name, p)}
+				err = st.e.panicked("batch", g.def.name, p)
 			}
 		}()
 		return g.def.call(ctx, st.scope, st.principal, keys)

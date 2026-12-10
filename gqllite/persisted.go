@@ -20,6 +20,10 @@ const (
 	PersistedAPQ PersistedMode = "apq"
 	// PersistedTrusted: Config.TrustedDocuments にあるクエリだけを受け付ける（許可リスト）。本番で任意のクエリを拒否したいとき。
 	PersistedTrusted PersistedMode = "trusted"
+	// PersistedTrustedReport: 移行の観測用。APQ と同じく任意のクエリを受け付けるが、TrustedDocuments に無いクエリには
+	// Stats.UntrustedDocument を立て、ログ（WARN）・トレース・監査に出す。クライアントが送るクエリが許可リストに
+	// そろったのを確かめてから PersistedTrusted に切り替える。問題があれば設定だけでこのモードに戻せる（docs/operations.md）
+	PersistedTrustedReport PersistedMode = "trusted-report"
 )
 
 // Persisted Query のエラーコード（Apollo 互換）。
@@ -85,7 +89,7 @@ func (e *Engine) resolveQuery(req Request) (string, *Error) {
 			return "", NewError(CodePersistedMismatch, "query does not match sha256Hash")
 		}
 		return q, nil
-	case PersistedAPQ:
+	case PersistedAPQ, PersistedTrustedReport:
 		if hash == "" {
 			return req.Query, nil
 		}
@@ -142,12 +146,12 @@ func ParseTrustedDocuments(r io.Reader) (map[string]string, error) {
 // validatePersisted は TrustedDocuments のハッシュを起動時に確かめる。
 func validatePersisted(c Config) error {
 	switch c.PersistedQueries {
-	case PersistedOff, PersistedAPQ, PersistedTrusted:
+	case PersistedOff, PersistedAPQ, PersistedTrusted, PersistedTrustedReport:
 	default:
-		return fmt.Errorf("gqllite: config PersistedQueries %q is unknown (use \"\", \"apq\" or \"trusted\")", c.PersistedQueries)
+		return fmt.Errorf("gqllite: config PersistedQueries %q is unknown (use \"\", \"apq\", \"trusted-report\" or \"trusted\")", c.PersistedQueries)
 	}
-	if c.PersistedQueries == PersistedTrusted && len(c.TrustedDocuments) == 0 {
-		return fmt.Errorf("gqllite: config PersistedQueries is \"trusted\" but TrustedDocuments is empty")
+	if (c.PersistedQueries == PersistedTrusted || c.PersistedQueries == PersistedTrustedReport) && len(c.TrustedDocuments) == 0 {
+		return fmt.Errorf("gqllite: config PersistedQueries is %q but TrustedDocuments is empty", c.PersistedQueries)
 	}
 	for h, q := range c.TrustedDocuments {
 		if QueryHash(q) != h {

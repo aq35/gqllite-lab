@@ -68,3 +68,87 @@ jobs:
         run: npm run build
       - name: embedded dist is up to date
         run: git diff --exit-code -- ../gqllite/playground/dist || (echo "run 'npm run build' in playground/ and commit gqllite/playground/dist" && exit 1)
+
+  conformance:
+    # gqllite の結果を graphql-js（conformance/package.json で固定した版）と比べる。docs/conformance.md
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: conformance/package-lock.json
+      - run: npm ci
+        working-directory: conformance
+      - name: export gqllite results
+        run: GQLLITE_CONFORMANCE_OUT=$RUNNER_TEMP/gqllite.json go test -count=1 -run TestConformanceExport ./gqllite
+      - name: compare with graphql-js
+        run: node conformance/compare.mjs $RUNNER_TEMP/gqllite.json
+
+  vulncheck:
+    # 既知の脆弱性（docs/operations.md「脆弱性の確認」）。例外は .github/govulncheck-allow.txt に期限つきで書く
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x' # go.mod の最小版（1.26.0）ではなく、1.26 の最新のパッチ（標準ライブラリの修正を含む）で確かめる
+      - name: govulncheck
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 -format json ./... > "$RUNNER_TEMP/vuln.json"
+          python3 .github/scripts/vulngate.py "$RUNNER_TEMP/vuln.json" .github/govulncheck-allow.txt
+
+  fuzz:
+    # 短時間の fuzz（パーサー・カーソル・入力の変換）。見つかった入力は testdata/fuzz に保存して回帰テストにする
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./gqllite, name: FuzzHTTPBody }
+          - { pkg: ./gqllite, name: FuzzQueryText }
+          - { pkg: ./gqllite, name: FuzzCursor }
+          - { pkg: ./gqllite, name: FuzzVariables }
+          - { pkg: ./example/drone/graph, name: FuzzDroneCursor }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ${{ matrix.target.pkg }} -run '^$' -fuzz '^${{ matrix.target.name }}$' -fuzztime 30s
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target.name }}
+          path: '**/testdata/fuzz/**'
+
+  schema-diff:
+    # 公開スキーマの破壊的な変更（docs/operations.md「バージョンと互換性」）。
+    # 意図した破壊的な変更は、PR に breaking-change ラベルを付けて通す
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: diff against the base branch
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          ALLOW: ${{ contains(github.event.pull_request.labels.*.name, 'breaking-change') }}
+        run: |
+          status=0
+          for f in example/carrier/schema.graphqls example/drone/schema.graphqls; do
+            if ! git cat-file -e "$BASE:$f" 2>/dev/null; then echo "$f: new"; continue; fi
+            git show "$BASE:$f" > "$RUNNER_TEMP/old.graphqls"
+            echo "### $f" | tee -a "$GITHUB_STEP_SUMMARY"
+            flag=""; if [ "$ALLOW" = "true" ]; then flag="-allow-breaking"; fi
+            go run ./cmd/gqllite diff $flag "$RUNNER_TEMP/old.graphqls" "$f" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          done
+          exit $status

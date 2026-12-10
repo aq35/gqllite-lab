@@ -17,18 +17,20 @@ import (
 // Registry は公開スキーマと、Go コードで宣言した解決方法の対応を持つ。
 // 登録が終わったら gqllite.New に渡す。gqllite.New が起動時の検証をまとめて行う。
 type Registry struct {
-	schema  *ast.Schema
-	tables  []*tableDef
-	objects map[string]*objectDef // GraphQL の型名 → 定義
-	root    map[string]*rootField
-	rootSeq []string
-	scalars map[string]func(any) (any, error)
-	errs    []error
-	columns []*node      // validate で集めた、使われているすべての列
-	batches []*batchDef  // validate で集めた、使われているすべての Batch / LoadEach
-	sources []*sourceDef // NewItemSource・NewListSource で登録した取得元
-	permFn  func(p *Principal, perm string) bool
-	perms   []string // validate で集めた RequirePermission の権限名（並べ替え済み）
+	schema     *ast.Schema
+	schemaHash string // SDL の SHA-256（追跡に使う）
+	tables     []*tableDef
+	objects    map[string]*objectDef // GraphQL の型名 → 定義
+	root       map[string]*rootField
+	rootSeq    []string
+	scalars    map[string]func(any) (any, error)
+	inputs     map[string]scalarInput
+	errs       []error
+	columns    []*node      // validate で集めた、使われているすべての列
+	batches    []*batchDef  // validate で集めた、使われているすべての Batch / LoadEach
+	sources    []*sourceDef // NewItemSource・NewListSource で登録した取得元
+	permFn     func(p *Principal, perm string) bool
+	perms      []string // validate で集めた RequirePermission の権限名（並べ替え済み）
 }
 
 // NewRegistry は公開スキーマ（SDL）を読み込む。スキーマには gqllite 独自のディレクティブを書かない。
@@ -37,12 +39,18 @@ func NewRegistry(sdl string) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gqllite: load schema: %w", err)
 	}
-	r := &Registry{
-		schema:  schema,
-		objects: map[string]*objectDef{},
-		root:    map[string]*rootField{},
-		scalars: map[string]func(any) (any, error){},
+	// gqlparser の組み込みの説明の誤記を、仕様（graphql-js）と同じ文に直す
+	if d := schema.Types["String"]; d != nil {
+		d.Description = strings.Replace(d.Description, "`String`scalar", "`String` scalar", 1)
 	}
+	r := &Registry{
+		schemaHash: OperationHash(sdl),
+		schema:     schema,
+		objects:    map[string]*objectDef{},
+		root:       map[string]*rootField{},
+		scalars:    map[string]func(any) (any, error){},
+	}
+	ScalarInput(r, "DateTime", parseDateTimeInput)
 	r.scalars["DateTime"] = func(v any) (any, error) {
 		t, ok := v.(time.Time)
 		if !ok {
@@ -513,6 +521,7 @@ func (r *Registry) validate() error {
 	if s.Mutation != nil || s.Subscription != nil {
 		add("gqllite: Mutation/Subscription are not supported (Query only)")
 	}
+	r.checkInputTypes(add)
 
 	// 値の DAG：構築エラー・循環・depth
 	state := map[*node]int{} // 0: 未訪問, 1: 訪問中, 2: 完了
@@ -779,6 +788,7 @@ func (r *Registry) validate() error {
 			}
 		}
 	}
+	r.checkParts(add)
 	return errors.Join(errs...)
 }
 
@@ -988,45 +998,6 @@ func (r *Registry) checkListArgs(where string, f *ast.FieldDefinition, l listOpt
 	}
 }
 
-// inputCompatible は引数の GraphQL の型と、Arg の Go の型 rt の対応を検証する。
-func (r *Registry) inputCompatible(t *ast.Type, rt reflect.Type) error {
-	if t.Elem != nil {
-		return fmt.Errorf("list arguments are not supported")
-	}
-	if !t.NonNull {
-		if rt.Kind() != reflect.Pointer {
-			return fmt.Errorf("the argument is nullable, so use a pointer type instead of %s", rt)
-		}
-		rt = rt.Elem()
-	} else if rt.Kind() == reflect.Pointer {
-		return fmt.Errorf("the argument is non-null; use %s instead of %s", rt.Elem(), rt)
-	}
-	k := rt.Kind()
-	ok := false
-	switch t.Name() {
-	case "Int":
-		ok = k >= reflect.Int && k <= reflect.Int64
-	case "Float":
-		ok = k == reflect.Float32 || k == reflect.Float64
-	case "String":
-		ok = k == reflect.String
-	case "ID":
-		ok = k == reflect.String || (k >= reflect.Int && k <= reflect.Int64)
-	case "Boolean":
-		ok = k == reflect.Bool
-	default:
-		if def := r.schema.Types[t.Name()]; def != nil && def.Kind == ast.Enum {
-			ok = k == reflect.String
-			break
-		}
-		return fmt.Errorf("argument type %s is not supported (Int, Float, String, ID, Boolean, enum)", t.Name())
-	}
-	if !ok {
-		return fmt.Errorf("Go type %s cannot receive %s", rt, t.Name())
-	}
-	return nil
-}
-
 // connection は Connection 型の形を検証する。
 func (r *Registry) connection(f *ast.FieldDefinition) (connShape, error) {
 	s := r.schema
@@ -1108,10 +1079,10 @@ func (r *Registry) connection(f *ast.FieldDefinition) (connShape, error) {
 }
 
 // compatible は GraphQL の型と Go の型 rt の対応を検証する（設計書 §11.4）。
+//
+// リスト型（[T]・[T!]・[T]!・[T!]!、入れ子も可）には Go の slice・array を対応させ、要素の型を再帰的に照合する。
+// Nullable の位置は nil になりうる型（Maybe・ポインタ・slice）でよい。nil の slice は null、空の slice は [] になる。
 func (r *Registry) compatible(t *ast.Type, rt reflect.Type) error {
-	if t.Elem != nil {
-		return fmt.Errorf("list-typed value fields are not supported")
-	}
 	if elem, ok := maybeElem(rt); ok {
 		if t.NonNull {
 			return fmt.Errorf("%s may have no result; bind it to a nullable field or wrap it with Must", rt)
@@ -1123,6 +1094,18 @@ func (r *Registry) compatible(t *ast.Type, rt reflect.Type) error {
 			return fmt.Errorf("%s may be nil but the field is non-null", rt)
 		}
 		rt = rt.Elem()
+	}
+	if t.Elem != nil {
+		if rt.Kind() != reflect.Slice && rt.Kind() != reflect.Array {
+			return fmt.Errorf("Go type %s cannot be returned as a list %s (use a slice)", rt, t)
+		}
+		if err := r.compatible(t.Elem, rt.Elem()); err != nil {
+			return fmt.Errorf("list element: %w", err)
+		}
+		return nil
+	}
+	if rt.Kind() == reflect.Slice && rt.Elem().Kind() != reflect.Uint8 {
+		return fmt.Errorf("Go type %s is a slice but %s is not a list", rt, t)
 	}
 	name := t.Name()
 	def := r.schema.Types[name]
@@ -1158,4 +1141,56 @@ func (r *Registry) compatible(t *ast.Type, rt reflect.Type) error {
 		return fmt.Errorf("Go type %s cannot be returned as %s", rt, name)
 	}
 	return nil
+}
+
+// checkParts は Part の名前が、その型の値を返すすべての取得元の SourceParts に宣言されていることを検証する。
+func (r *Registry) checkParts(add func(string, ...any)) {
+	for _, od := range r.objects {
+		if od.goType == nil {
+			continue
+		}
+		used := map[string]string{} // 部分 → フィールド
+		seen := map[*node]bool{}
+		var walk func(field string, n *node)
+		walk = func(field string, n *node) {
+			if n == nil || seen[n] {
+				return
+			}
+			seen[n] = true
+			if n.part != "" && n.owner == od.goType {
+				used[n.part] = field
+			}
+			for _, in := range n.inputs {
+				walk(field, in)
+			}
+		}
+		for _, name := range od.order {
+			f := od.fields[name]
+			walk(od.gqlName+"."+name, f.value)
+			if f.rel != nil {
+				walk(od.gqlName+"."+name, f.rel.parentKey)
+			}
+		}
+		if len(used) == 0 {
+			continue
+		}
+		parts := make([]string, 0, len(used))
+		for p := range used {
+			parts = append(parts, p)
+		}
+		sort.Strings(parts)
+		for _, d := range r.sources {
+			if d.goType != od.goType {
+				continue
+			}
+			for _, p := range parts {
+				switch {
+				case d.parts == nil:
+					add("gqllite: %s: Part(%q) is used, but %s declares no parts (use gqllite.SourceParts)", used[p], p, d)
+				case !d.parts[p]:
+					add("gqllite: %s: Part(%q) is not declared by %s (SourceParts)", used[p], p, d)
+				}
+			}
+		}
+	}
 }

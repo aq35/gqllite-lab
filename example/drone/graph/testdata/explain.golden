@@ -1,0 +1,51 @@
+# Tables
+
+# Fields
+Query.viewer  [rootValue]  -> source:RootValue(graph.Viewer)
+Query.drone  [lookupFrom]  policy=drone.visible  -> source:fleet.GetDrones
+    args     id
+Query.drones  [listFrom]  policy=drone.visible  -> source:fleet.ListDrones
+Diagnostics.version  [computed]
+Diagnostics.motorTempsC  [computed]
+Diagnostics.errorCodes  [computed]
+Drone.id  [computed]
+Drone.name  [computed]
+Drone.model  [computed]
+Drone.serialNumber  [computed]  permission=drone.serial:read
+Drone.maintenanceNote  [computed]  permission=drone.maintenance:read
+Drone.telemetry  [nested]  -> source:graph.Reading
+    batches  fleet.Snapshots
+Drone.batteryLevel  [computed]
+    batches  fleet.Snapshots
+Drone.stale  [computed]
+    batches  fleet.Snapshots
+Drone.returnHomeAvailable  [computed]
+    batches  fleet.Snapshots
+Drone.capabilities  [computed]
+    batches  fleet.Snapshots
+Drone.reasonCodes  [computed]
+    batches  fleet.Snapshots
+Drone.statusLabel  [computed]
+    batches  fleet.Snapshots
+Drone.flights  [hasManyFrom]  policy=drone.visible  -> source:fleet.FlightsByDrone
+Flight.id  [computed]
+Flight.startedAt  [computed]
+Flight.distanceM  [computed]
+Flight.drone  [belongsToFrom]  policy=drone.visible  -> source:fleet.GetDrones
+Telemetry.version  [computed]
+Telemetry.capturedAt  [computed]
+Telemetry.observedAt  [computed]
+Telemetry.stale  [computed]
+Telemetry.batteryPct  [computed]
+Telemetry.mode  [computed]
+Telemetry.latitude  [computed]
+Telemetry.longitude  [computed]
+Telemetry.altitudeM  [computed]
+Telemetry.diagnostics  [nested]  -> source:fleet.Diagnostics
+    batches  fleet.DiagnosticsAt
+Viewer.subject  [computed]
+Viewer.tenantId  [computed]
+Viewer.role  [computed]
+Viewer.assignedDrone  [belongsToFrom]  policy=drone.visible  -> source:fleet.GetDrones
+
+# Column -> public fields

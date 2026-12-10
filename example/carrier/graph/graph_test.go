@@ -535,7 +535,21 @@ func TestBatchFailures(t *testing.T) {
 		e := newEnvWith(t, memoryBackend(), gqllite.DefaultConfig(), fake)
 		r := do(t, e, t1, q)
 		eq(t, "names", names(r.At("carriers", "nodes"), "name"), []any{"Charlie", "Bravo", "Alpha"})
-		// 3 行とも同じ原因なので 1 件にまとめ、影響した path を extensions に入れる（設計書 R4）
+		// 既定は仕様どおり、位置ごとに 1 件（それぞれの path）
+		if got, want := strings.Join(codes(r), " "), "INTERNAL_SERVER_ERROR@carriers.nodes.0.estimatedArrival INTERNAL_SERVER_ERROR@carriers.nodes.1.estimatedArrival INTERNAL_SERVER_ERROR@carriers.nodes.2.estimatedArrival"; got != want {
+			t.Errorf("errors = %s", got)
+		}
+		for _, er := range r.Errors {
+			if er.Message != "internal error" {
+				t.Errorf("not masked: %+v", er)
+			}
+		}
+
+		// SummarizeErrors（オプトイン）: 3 行とも同じ原因なので 1 件にまとめ、影響した path を extensions に入れる（設計書 R4）
+		cfg := gqllite.DefaultConfig()
+		cfg.SummarizeErrors = true
+		e = newEnvWith(t, memoryBackend(), cfg, fake)
+		r = do(t, e, t1, q)
 		if len(r.Errors) != 1 {
 			t.Fatalf("errors = %v", codes(r))
 		}
@@ -559,7 +573,7 @@ func TestBatchFailures(t *testing.T) {
 		if d := time.Since(start); d > time.Second {
 			t.Errorf("took %v; the batch timeout did not apply", d)
 		}
-		if len(r.Errors) != 1 || r.Errors[0].Code() != "TIMEOUT" || r.Errors[0].Extensions["affectedCount"] != 3.0 {
+		if len(r.Errors) != 3 || r.Errors[0].Code() != "TIMEOUT" || r.Errors[2].Code() != "TIMEOUT" {
 			t.Errorf("errors = %s", r.Raw)
 		}
 		eq(t, "names", names(r.At("carriers", "nodes"), "name"), []any{"Charlie", "Bravo", "Alpha"})
@@ -820,6 +834,17 @@ func TestDebugExtension(t *testing.T) {
 		}
 		if len(d.SQL) == 0 || !strings.Contains(strings.ReplaceAll(d.SQL[0].Text, `"`, "`"), "FROM `carriers`") {
 			t.Errorf("sql = %+v", d.SQL)
+		}
+		// バインド値（テナント ID・キー）は既定では型だけ（issue #4）
+		if len(d.SQL) > 0 && len(d.SQL[0].Args) == 0 {
+			t.Errorf("no bind values recorded: %+v", d.SQL[0])
+		}
+		for _, s := range d.SQL {
+			for _, a := range s.Args {
+				if str, ok := a.(string); !ok || !strings.HasPrefix(str, "<") {
+					t.Errorf("bind value is not redacted: %#v in %s", a, s.Text)
+				}
+			}
 		}
 		if len(d.Sets) != 3 || d.TimingMs["total"] <= 0 {
 			t.Errorf("sets = %d timing = %v", len(d.Sets), d.TimingMs)

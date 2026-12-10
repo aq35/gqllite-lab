@@ -14,9 +14,6 @@ import (
 //go:embed all:playground/dist
 var playgroundFiles embed.FS
 
-// Version は Playground に表示するバージョン。
-const Version = "0.3.0"
-
 // playgroundCSP はスクリプトを自分自身のオリジンに限る。connect-src はほかの環境のエンドポイントも叩けるように開けておく。
 const playgroundCSP = "default-src 'self'; script-src 'self'; connect-src *; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 

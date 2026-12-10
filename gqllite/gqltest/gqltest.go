@@ -73,6 +73,17 @@ func (r *Recorder) FetchCount(op, table string) int {
 // キーが SourceMaxKeys を超えて分割された呼び出しも 1 回ずつ数える（分割を除いた回数は SourceGroups）。
 func (r *Recorder) SourceCount(name string) int { return r.FetchCount("source", name) }
 
+// SourceFields は取得元 name への呼び出しごとに要求した部分（ItemRequest.Fields・PageRequest.Fields）。
+func (r *Recorder) SourceFields(name string) [][]string {
+	var out [][]string
+	for _, f := range r.Fetches() {
+		if f.Op == "source" && f.Table == name {
+			out = append(out, append([]string{}, f.Fields...))
+		}
+	}
+	return out
+}
+
 // SourceGroups は取得元 name の呼び出しを、階層ごとに 1 つと数えた回数（キーの分割を除いた論理的な回数）。
 func (r *Recorder) SourceGroups(name string) int {
 	levels := map[int]bool{}

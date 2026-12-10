@@ -1,0 +1,12 @@
+{
+  "name": "gqllite-conformance",
+  "private": true,
+  "type": "module",
+  "description": "gqllite の結果を graphql-js（固定版）と比べる",
+  "scripts": {
+    "compare": "node compare.mjs"
+  },
+  "dependencies": {
+    "graphql": "16.15.0"
+  }
+}

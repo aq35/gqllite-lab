@@ -7,22 +7,36 @@
 // 開発用の X-Demo-User: admin / op1（d1 担当）/ op3（d3 担当）/ op0（担当なし）/ admin2（別テナント）/ guest。
 // DRONE_COGNITO_REGION・DRONE_COGNITO_USER_POOL_ID・DRONE_COGNITO_CLIENT_ID を設定すると、
 // Cognito の ID トークン（Authorization: Bearer）で認証する（X-Demo-User は使えなくなる）。
+//
+// 取得元の差し替え（issue #3）: DRONE_MYSQL_DSN または DRONE_PG_DSN を設定すると、メモリの fleet.Service の代わりに
+// DB の fleetdb.Store を使う（公開スキーマ・登録・認可は同じ）。テーブルはアプリが作る（gqllite はマイグレーションを
+// 管理しない）。デモでは DRONE_DB_SEED=1 で fleetdb/schema_*.sql を適用し、固定データを入れ直す。
+//
+// 運用（issue #4）: /healthz（liveness）・/readyz（readiness。DB の実装なら Ping）、SIGTERM で停止の準備（readiness を 503 に
+// して DRONE_DRAIN_DELAY だけ待つ）をしてから、処理中のリクエストを終えて止まる。監査イベントは標準出力に JSON で出す。
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
-	"github.com/aq35/gqllite-lab/example/drone/apperr"
 	"github.com/aq35/gqllite-lab/example/drone/authz"
 	"github.com/aq35/gqllite-lab/example/drone/cognito"
 	"github.com/aq35/gqllite-lab/example/drone/fleet"
+	"github.com/aq35/gqllite-lab/example/drone/fleetdb"
 	"github.com/aq35/gqllite-lab/example/drone/graph"
 	"github.com/aq35/gqllite-lab/gqllite"
+	"github.com/aq35/gqllite-lab/gqllite/sqlrepo"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jmoiron/sqlx"
 )
 
 const playgroundQuery = `{
@@ -56,8 +70,11 @@ func run(logger *slog.Logger) error {
 		cfg.PlaygroundQuery = playgroundQuery
 	}
 	// 時計を動かすと stale が変わる（デモでは固定の時刻を使う）
-	svc := fleet.Fixture()
-	eng, err := graph.New(svc, cfg, logger)
+	reader, err := openReader(logger)
+	if err != nil {
+		return err
+	}
+	eng, err := graph.New(reader, cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -71,10 +88,84 @@ func run(logger *slog.Logger) error {
 		logger.Warn("using X-Demo-User authentication (development only)")
 		auth = demoAuth
 	}
+	// 監査: 標準出力の JSON（本番では監査ログの送り先に差し替える）。失った件数は gap として残る
+	auditor := gqllite.NewAuditor(eng, gqllite.AuditSinkFunc(func(ctx context.Context, evs []gqllite.AuditEvent) error {
+		for _, ev := range evs {
+			logger.LogAttrs(ctx, slog.LevelInfo, "audit", slog.Any("event", ev))
+		}
+		return nil
+	}), gqllite.AuditConfig{}, logger)
+	eng.SetHooks(gqllite.CombineHooks(eng.Hooks(), auditor.Hooks()))
+
 	h := gqllite.NewHandler(eng, auth, logger)
-	srv := &http.Server{Addr: addr, Handler: withRequestID(h), ReadHeaderTimeout: 5 * time.Second}
-	logger.Info("listening", "addr", addr)
-	return srv.ListenAndServe()
+	if p, ok := reader.(interface{ Ping(context.Context) error }); ok {
+		h.AddReadyCheck("fleet-db", p.Ping)
+	}
+	// 本文の読み込みと応答の書き込みの期限（QueryTimeout の範囲外）
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: cfg.QueryTimeout + 10*time.Second}
+
+	errc := make(chan error, 1)
+	go func() {
+		logger.Info("listening", "addr", addr, "gqllite_version", gqllite.Version, "schema_hash", eng.SchemaHash())
+		errc <- srv.ListenAndServe()
+	}()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	select {
+	case err := <-errc:
+		return err
+	case sig := <-stop:
+		// 停止の準備: readiness を 503 にして、ロードバランサーが外すのを待つ（その間も届いたリクエストは処理する）
+		delay := 5 * time.Second
+		if d, err := time.ParseDuration(os.Getenv("DRONE_DRAIN_DELAY")); err == nil {
+			delay = d
+		}
+		logger.Info("draining", "signal", sig.String(), "delay", delay.String())
+		h.Drain()
+		time.Sleep(delay)
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.QueryTimeout+5*time.Second)
+		defer cancel()
+		err := srv.Shutdown(ctx) // 新しい接続を止め、処理中のリクエストを待つ
+		if aerr := auditor.Close(ctx); aerr != nil {
+			logger.Warn("audit flush incomplete", "pending", auditor.Stats().Pending)
+		}
+		logger.Info("stopped", "audit_dropped", auditor.Stats().Dropped)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+// openReader は設定に応じてメモリか DB の実装を返す。
+func openReader(logger *slog.Logger) (fleet.Reader, error) {
+	fixture := fleet.Fixture()
+	driver, dsn, dialect, ddl := "", "", sqlrepo.MySQL, ""
+	if d := os.Getenv("DRONE_MYSQL_DSN"); d != "" {
+		driver, dsn, dialect, ddl = "mysql", d, sqlrepo.MySQL, fleetdb.MySQLSchema
+	} else if d := os.Getenv("DRONE_PG_DSN"); d != "" {
+		driver, dsn, dialect, ddl = "pgx", d, sqlrepo.Postgres, fleetdb.PostgresSchema
+	}
+	if driver == "" {
+		logger.Info("fleet source", "impl", "memory")
+		return fixture, nil
+	}
+	db, err := sqlx.Open(driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	store := fleetdb.New(db, dialect, fixture.Now)
+	if os.Getenv("DRONE_DB_SEED") == "1" {
+		if err := fleetdb.ApplySchema(ctx, db, ddl); err != nil {
+			return nil, err
+		}
+		if err := store.Load(ctx, fixture.Dump()); err != nil {
+			return nil, err
+		}
+	}
+	logger.Info("fleet source", "impl", driver) // DSN はログに出さない
+	return store, nil
 }
 
 func demoAuth(r *http.Request) (*gqllite.Principal, error) {
@@ -91,15 +182,4 @@ func demoAuth(r *http.Request) (*gqllite.Principal, error) {
 		return nil, nil
 	}
 	return &gqllite.Principal{Subject: u.Subject, TenantID: u.TenantID, Roles: []string{string(u.Role)}, Data: u}, nil
-}
-
-// withRequestID はリクエスト ID を context に入れる（エラーの extensions.requestId とログの突き合わせに使う）。
-func withRequestID(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b := make([]byte, 8)
-		_, _ = rand.Read(b)
-		id := hex.EncodeToString(b)
-		w.Header().Set("X-Request-ID", id)
-		next.ServeHTTP(w, r.WithContext(apperr.WithRequestID(r.Context(), id)))
-	})
 }

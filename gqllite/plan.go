@@ -1,6 +1,7 @@
 package gqllite
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"hash/fnv"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,6 +180,7 @@ type queryPlan struct {
 	vars    map[string]any
 	cost    int64
 	rows    map[*objectSet]int64 // 集合ごとの推定行数
+	denials []Denial             // フィールド認可で拒否したフィールドと規則（観測用。並べ替え済み・重複なし）
 }
 
 // ==== 計画の組み立て ====
@@ -198,6 +201,16 @@ type planner struct {
 	sets      []*objectSet
 	setIndex  map[setKey]*objectSet
 	clones    map[cloneKey]*node
+	denials   map[Denial]bool
+	args      map[*ast.Field]map[string]any // 変換済みの引数（coerceOperation）
+}
+
+// argsOf は変換済みの引数を返す。
+func (p *planner) argsOf(f *ast.Field) map[string]any {
+	if a, ok := p.args[f]; ok {
+		return a
+	}
+	return map[string]any{}
 }
 
 // cloneKey は「引数に依存する値」と「引数の値」の組。同じ組なら（エイリアスが違っても）同じ値を共有する。
@@ -214,6 +227,12 @@ func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[
 	for _, perm := range reg.granted(principal) {
 		p.perms[perm] = true
 	}
+	// 引数を変換・検証する。失敗したら I/O の前に要求エラーにする
+	args, aerr := reg.coerceOperation(op, vars)
+	if aerr != nil {
+		return nil, aerr
+	}
+	p.args = args
 	root, err := p.query([]ast.SelectionSet{op.SelectionSet})
 	if err != nil {
 		return nil, err
@@ -222,6 +241,10 @@ func buildPlan(reg *Registry, cfg Config, op *ast.OperationDefinition, vars map[
 		return nil, NewError(CodeTooManyAliases, "query uses %d aliases, the limit is %d", p.aliases, cfg.MaxAliases)
 	}
 	plan := &queryPlan{root: root, sets: p.sets, depth: p.depth, aliases: p.aliases, vars: vars}
+	for d := range p.denials {
+		plan.denials = append(plan.denials, d)
+	}
+	slices.SortFunc(plan.denials, func(a, b Denial) int { return cmp.Or(cmp.Compare(a.Field, b.Field), cmp.Compare(a.Rule, b.Rule)) })
 	for _, s := range p.sets {
 		s.eval, s.maxDepth = evalOrder(s.needed)
 		for len(plan.levels) < s.level {
@@ -416,14 +439,14 @@ func (p *planner) query(sels []ast.SelectionSet) ([]*respNode, *Error) {
 			if !p.cfg.IntrospectionEnabled {
 				return nil, p.errAt(g, NewError(CodeIntrospectionOff, "introspection is disabled"))
 			}
-			n.kind, n.ast, n.args = respIntrospection, g.fields, f0.ArgumentMap(p.vars)
+			n.kind, n.ast, n.args = respIntrospection, g.fields, p.argsOf(f0)
 			continue
 		}
 		if err := p.enter(1, g); err != nil {
 			return nil, err
 		}
 		rf := p.reg.root[f0.Name]
-		args := f0.ArgumentMap(p.vars)
+		args := p.argsOf(f0)
 		if rf.kind == rootSource {
 			if err := p.rootSource(n, g, rf, args); err != nil {
 				return nil, err
@@ -490,6 +513,14 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		if (fd.role != "" && !p.principal.HasRole(fd.role)) || (fd.perm != "" && !p.perms[fd.perm]) {
 			// フィールド認可：拒否したフィールドの値は計画に入れない（そのフィールドだけが必要とする列は取得しない）
 			n.kind = respDenied
+			rule := "perm:" + fd.perm
+			if fd.role != "" && !p.principal.HasRole(fd.role) {
+				rule = "role:" + fd.role
+			}
+			if p.denials == nil {
+				p.denials = map[Denial]bool{}
+			}
+			p.denials[Denial{Field: obj.gqlName + "." + f0.Name, Rule: rule}] = true
 			if p.principal == nil || p.principal.Subject == "" {
 				n.denied = NewError(CodeUnauthenticated, "authentication required")
 			} else {
@@ -500,9 +531,11 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 		if fd.value != nil {
 			v := fd.value
 			if v.hasArg {
-				args := f0.ArgumentMap(p.vars)
-				key, _ := json.Marshal(args)
-				var err error
+				args := p.argsOf(f0)
+				key, err := json.Marshal(args)
+				if err != nil {
+					key = []byte(fmt.Sprintf("%#v", args)) // fmt はマップのキーを並べ替えて出力する
+				}
 				if v, err = p.instantiate(v, args, string(key)); err != nil {
 					return nil, p.errAt(g, NewError(CodeBadUserInput, "%v", err))
 				}
@@ -567,7 +600,7 @@ func (p *planner) object(set *objectSet, sels []ast.SelectionSet, depth int) ([]
 			}
 			n.children = children
 		default:
-			page, err := p.pageArgs(g, rel.list, rel.child, f0.ArgumentMap(p.vars))
+			page, err := p.pageArgs(g, rel.list, rel.child, p.argsOf(f0))
 			if err != nil {
 				return nil, err
 			}
@@ -602,7 +635,11 @@ func (p *planner) instantiate(n *node, args map[string]any, key string) (*node, 
 	c.id = nodeSeq.Add(1)
 	c.hasArg = false
 	if n.kind == nArg {
-		v, err := n.decode(args[n.field])
+		raw, set := args[n.field]
+		if !set {
+			raw = unsetInput
+		}
+		v, err := n.decode(raw)
 		if errors.Is(err, errUnexpectedNull) {
 			return nil, fmt.Errorf("argument %s must not be null", n.field)
 		}

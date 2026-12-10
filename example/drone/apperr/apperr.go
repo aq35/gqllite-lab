@@ -18,7 +18,9 @@ const (
 	InvalidTransition Kind = "INVALID_TRANSITION"
 	SafetyViolation   Kind = "SAFETY_VIOLATION"
 	NotSupported      Kind = "NOT_SUPPORTED"
-	Internal          Kind = "INTERNAL"
+	// VersionUnavailable は指定した版の詳細を取得できない（最新の値で置き換えない）
+	VersionUnavailable Kind = "VERSION_UNAVAILABLE"
+	Internal           Kind = "INTERNAL"
 )
 
 // Error はアプリのエラー。Message と Params はクライアントに見せてよい。Cause は見せない。

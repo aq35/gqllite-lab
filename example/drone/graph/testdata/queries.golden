@@ -1,0 +1,76 @@
+## list/admin
+query:    { drones(first: 20) { totalCount nodes { id name statusLabel telemetry { version stale } } } }
+outcome:  success
+plan:     depth=4 aliases=0 levels=2 cost=42
+io:       batch fleet.Snapshots calls=1 keys=4
+io:       source fleet.ListDrones fields=[] calls=1 keys=1
+memo:     hits=0
+access:   drone.visible=all
+
+## list/operator
+query:    { drones(first: 20) { totalCount nodes { id name statusLabel telemetry { version stale } } } }
+outcome:  success
+plan:     depth=4 aliases=0 levels=2 cost=42
+io:       batch fleet.Snapshots calls=1 keys=1
+io:       source fleet.ListDrones fields=[] calls=1 keys=1
+memo:     hits=0
+access:   drone.visible=keys(1)
+
+## list/operator-unassigned
+query:    { drones(first: 20) { totalCount nodes { id name statusLabel telemetry { version stale } } } }
+outcome:  success
+plan:     depth=4 aliases=0 levels=2 cost=42
+memo:     hits=0
+access:   drone.visible=none
+
+## list/anonymous
+query:    { drones(first: 20) { totalCount nodes { id name statusLabel telemetry { version stale } } } }
+outcome:  unauthenticated
+plan:     depth=4 aliases=0 levels=2 cost=42
+memo:     hits=0
+error:    UNAUTHENTICATED@drones
+
+## detail/admin
+query:    { drone(id: "d1") { id serialNumber maintenanceNote telemetry { version diagnostics { version errorCodes } } flights(first: 2) { totalCount nodes { id drone { name } } } } }
+outcome:  success
+plan:     depth=5 aliases=0 levels=3 cost=12
+io:       batch fleet.DiagnosticsAt calls=1 keys=1
+io:       batch fleet.Snapshots calls=1 keys=1
+io:       source fleet.FlightsByDrone fields=[] calls=1 keys=1
+io:       source fleet.GetDrones fields=[maintenance,serial] calls=1 keys=1
+memo:     hits=1
+access:   drone.visible=all
+
+## detail/operator
+query:    { drone(id: "d1") { id serialNumber maintenanceNote telemetry { version diagnostics { version errorCodes } } flights(first: 2) { totalCount nodes { id drone { name } } } } }
+outcome:  partial
+plan:     depth=5 aliases=0 levels=3 cost=12
+io:       batch fleet.DiagnosticsAt calls=1 keys=1
+io:       batch fleet.Snapshots calls=1 keys=1
+io:       source fleet.FlightsByDrone fields=[] calls=1 keys=1
+io:       source fleet.GetDrones fields=[serial] calls=1 keys=1
+memo:     hits=1
+access:   drone.visible=keys(1)
+denied:   Drone.maintenanceNote perm:drone.maintenance:read
+error:    FORBIDDEN@drone.maintenanceNote
+
+## detail/guest
+query:    { drone(id: "d1") { id serialNumber maintenanceNote telemetry { version diagnostics { version errorCodes } } flights(first: 2) { totalCount nodes { id drone { name } } } } }
+outcome:  success
+plan:     depth=5 aliases=0 levels=3 cost=12
+memo:     hits=0
+access:   drone.visible=none
+denied:   Drone.maintenanceNote perm:drone.maintenance:read
+denied:   Drone.serialNumber perm:drone.serial:read
+
+## nested/admin
+query:    { drones(first: 100) { nodes { telemetry { mode } flights(first: 2) { nodes { drone { batteryLevel } } } } } }
+outcome:  success
+plan:     depth=6 aliases=0 levels=3 cost=605
+io:       batch fleet.Snapshots calls=1 keys=4
+io:       source fleet.FlightsByDrone fields=[] calls=1 keys=4
+io:       source fleet.GetDrones fields=[] calls=1 keys=3
+io:       source fleet.ListDrones fields=[] calls=1 keys=1
+memo:     hits=3
+access:   drone.visible=all
+

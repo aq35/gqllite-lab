@@ -103,8 +103,12 @@ func (in *introspector) field(v introVal, name string, args map[string]any) any 
 		case "mutationType", "subscriptionType":
 			return nil
 		case "types":
+			used := referencedScalars(obj)
 			names := make([]string, 0, len(obj.Types))
-			for n := range obj.Types {
+			for n, def := range obj.Types {
+				if builtinScalar(def) && !used[n] {
+					continue // 参照されていない組み込みスカラーは含めない（仕様 3.5）
+				}
 				names = append(names, n)
 			}
 			sort.Strings(names)
@@ -341,4 +345,37 @@ func strArg(d *ast.Directive, name, def string) string {
 		}
 	}
 	return def
+}
+
+func builtinScalar(def *ast.Definition) bool {
+	if def.Kind != ast.Scalar || !def.BuiltIn {
+		return false
+	}
+	switch def.Name {
+	case "Int", "Float", "String", "Boolean", "ID":
+		return true
+	}
+	return false
+}
+
+// referencedScalars は、フィールド・引数・入力フィールド・公開するディレクティブの引数（introspection の型を含む）が参照する型名。
+func referencedScalars(s *ast.Schema) map[string]bool {
+	used := map[string]bool{}
+	for _, def := range s.Types {
+		for _, f := range def.Fields {
+			used[f.Type.Name()] = true
+			for _, a := range f.Arguments {
+				used[a.Type.Name()] = true
+			}
+		}
+	}
+	for n, d := range s.Directives {
+		if hiddenDirectives[n] {
+			continue
+		}
+		for _, a := range d.Arguments {
+			used[a.Type.Name()] = true
+		}
+	}
+	return used
 }
